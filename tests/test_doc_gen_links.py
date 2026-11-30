@@ -32,6 +32,9 @@ RICHDOCUMENTS_TEXT_TASK_TYPE = 'richdocuments:text_to_text_document'
 RICHDOCUMENTS_SPREADSHEET_TASK_TYPE = 'richdocuments:text_to_spreadsheet_document'
 RICHDOCUMENTS_SLIDES_TASK_TYPE = 'richdocuments:slide_deck_generation'
 
+OFFICE_DOCGEN_TEXT_TASK_TYPE = 'office_docgen:text_to_document'
+OFFICE_DOCGEN_SPREADSHEET_TASK_TYPE = 'office_docgen:text_to_spreadsheet'
+
 # A full richdocuments instance: every format the tool knows is servable.
 RICHDOCUMENTS_TASK_TYPES = {
 	RICHDOCUMENTS_TEXT_TASK_TYPE: {},
@@ -215,6 +218,40 @@ def test_unknown_format_request_names_the_available_formats():
 def test_no_servable_formats_means_no_tools():
 	nc = _FakeNextcloudApp(tasktypes={'core:text2text': {}})
 	assert asyncio.run(doc_gen.get_tools(nc)) == []
+
+
+def test_office_docgen_serves_documents_and_spreadsheets_without_richdocuments():
+	nc = _FakeNextcloudApp(tasktypes={OFFICE_DOCGEN_TEXT_TASK_TYPE: {}, OFFICE_DOCGEN_SPREADSHEET_TASK_TYPE: {}})
+	assert asyncio.run(doc_gen.is_available(nc)) is True
+	description = _tool_description(doc_gen, nc, 'generate_document')
+	assert 'allowed values are "text document", "pdf", "spreadsheet" and "excel spreadsheet"' in description
+
+
+def test_office_docgen_pdf_request_uses_its_task_type():
+	nc = _FakeNextcloudApp(task_id=11, file_id=5, tasktypes={OFFICE_DOCGEN_TEXT_TASK_TYPE: {}})
+	generate_document = _tool_coroutine(doc_gen, nc, 'generate_document')
+	link = asyncio.run(generate_document(input='Report', format='pdf'))
+	((_, _, payload),) = _schedule_calls(nc)
+	assert payload['type'] == OFFICE_DOCGEN_TEXT_TASK_TYPE
+	assert payload['input'] == {'text': 'Report', 'target_format': 'pdf'}
+	_assert_clean_link(link, f'{NEXTCLOUD_URL}/11/output-file/5/download')
+
+
+def test_office_docgen_excel_request_uses_its_task_type():
+	nc = _FakeNextcloudApp(tasktypes={OFFICE_DOCGEN_SPREADSHEET_TASK_TYPE: {}})
+	generate_document = _tool_coroutine(doc_gen, nc, 'generate_document')
+	asyncio.run(generate_document(input='Budget', format='excel spreadsheet'))
+	((_, _, payload),) = _schedule_calls(nc)
+	assert payload['type'] == OFFICE_DOCGEN_SPREADSHEET_TASK_TYPE
+	assert payload['input'] == {'text': 'Budget', 'target_format': 'xlsx'}
+
+
+def test_richdocuments_wins_when_both_apps_are_registered():
+	nc = _FakeNextcloudApp(tasktypes={**RICHDOCUMENTS_TASK_TYPES, OFFICE_DOCGEN_TEXT_TASK_TYPE: {}})
+	generate_document = _tool_coroutine(doc_gen, nc, 'generate_document')
+	asyncio.run(generate_document(input='Report', format='text document'))
+	((_, _, payload),) = _schedule_calls(nc)
+	assert payload['type'] == RICHDOCUMENTS_TEXT_TASK_TYPE
 
 
 def test_image_download_link_built_from_bare_absolute_url():
