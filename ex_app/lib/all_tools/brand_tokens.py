@@ -16,12 +16,15 @@ written, so neither the model nor the (untrusted) guidelines document can put
 CSS, layout or anything else into the theme. Geometry is not even representable
 in the schema.
 
-Filling the form is a proposal, not a configuration: the first call extracts and
-validates the values and answers with what it found, nothing is written until
-the user has seen the values and a confirming call applies them. A hallucinated
-or wrong extraction therefore stops at the question instead of silently
-branding every future deck, and what gets written is the stored proposal, so
-the confirmed values are exactly the shown values.
+Reading and writing are two tools, so the values are confirmed in the
+cross-cutting HITL dialog like any other sensitive call, and this module keeps
+no state of its own: ``extract_brand_guidelines`` only reads. It extracts and
+validates the values and hands them to the model. ``apply_brand_guidelines``
+takes those values as its arguments, so the standard confirmation dialog shows
+the user exactly what is about to be saved, and it is marked ``always_confirm``
+because creating the file destroys nothing and would otherwise run unasked. A
+hallucinated or wrong extraction therefore stops at that dialog, and what is
+written is what the user saw there.
 
 The schema below MIRRORS SlidePrepper's marp_slides/design_tokens.py (key set,
 color shapes, font name length and forbidden characters). The two apps ship
@@ -33,7 +36,6 @@ malformed one with a logged warning.
 """
 import json
 import re
-import time
 
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -44,9 +46,11 @@ from ex_app.lib.all_tools.lib.files import MAX_FILE_SIZE, TEXT_LIKE_MIMETYPE_PAR
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
+	always_confirm,
 	destructive_if,
 	impulse,
 	item_count,
+	read_only,
 	reversibility,
 )
 from ex_app.lib.all_tools.lib.task_processing import run_task
@@ -236,18 +240,18 @@ def success_reply(tokens: dict, note: str | None) -> str:
 	return '\n'.join(lines)
 
 
-def proposal_reply(tokens: dict, note: str | None) -> str:
-	"""What the proposing call answers. The result goes to the model, not the
-	user, so it says to relay the values and ask; the write happens only in the
-	confirming call."""
+def extraction_reply(tokens: dict, note: str | None) -> str:
+	"""What the extracting tool answers. The result goes to the model, not the
+	user, so it says to relay the values and hand them to the applying tool; the
+	write happens only there, behind the user's confirmation."""
 	lines = [
 		f'Extracted from your brand guidelines: {_values_phrase(tokens)}. Nothing has been saved yet.',
-		'Show these values to the user and ask them to confirm (they can reply "apply" or "yes"). Only once '
-		'the user has agreed, call this tool again with confirm=true: the proposed values are then saved as '
-		f'the deck branding ({TOKENS_PATH}) that every future deck uses automatically, including scheduled '
-		'and automated decks. Values left out keep the stock defaults.',
-		'To propose different values instead, call this tool again with another guidelines file; the latest '
-		'proposal is the one a confirming call saves.',
+		'Show these values to the user, then save them by calling apply_brand_guidelines with exactly these '
+		'values: the user is asked to confirm them in a dialog, and only a confirmed call writes the deck '
+		f'branding ({TOKENS_PATH}) that every future deck uses automatically, including scheduled and '
+		'automated decks. Leave out a value the guidelines do not state; values left out keep the stock defaults.',
+		'If the user asks for other values, pass those to apply_brand_guidelines instead: the user reviews '
+		'whatever is passed in the dialog.',
 	]
 	if 'font_family' in tokens:
 		lines.append('The font is applied by name; if the server does not have it installed, decks fall back to Inter.')
@@ -257,46 +261,6 @@ def proposal_reply(tokens: dict, note: str | None) -> str:
 
 
 NOT_CHANGED = 'The deck branding was not changed.'
-
-NO_PROPOSAL_YET = (
-	'No branding was proposed yet, so there is nothing to apply. Call this tool with the file id of the '
-	f'brand guidelines document or logo first: the extracted values are proposed for the user to confirm, '
-	f'and only a confirming call saves them. {NOT_CHANGED}'
-)
-
-
-# The proposal bridges two chat messages: the model proposes, the user reads and
-# answers, and the confirming call may arrive a message later. The tools
-# themselves cannot hold it -- get_tools drops its per-user cache every minute
-# -- so the pending proposal lives here, per user, like the Deck card radii.
-# The tool layer sees users, not conversations, so expiry is approximated: a
-# proposal is consumed by the confirming write and dies of old age after
-# PROPOSAL_TTL, keeping yesterday's conversation from applying today. A new
-# proposal overwrites an old one, so the latest always wins.
-PROPOSAL_TTL = 30 * 60
-_proposals: dict[str, dict] = {}
-
-
-def _forget_expired_proposals(now: float) -> None:
-	"""Drop the proposals the next confirming call would refuse anyway."""
-	for user_id in [u for u, p in _proposals.items() if now - p['proposed_at'] > PROPOSAL_TTL]:
-		del _proposals[user_id]
-
-
-def _remember_proposal(user_id: str, tokens: dict, note: str | None) -> None:
-	now = time.time()
-	_forget_expired_proposals(now)
-	_proposals[user_id] = {'tokens': tokens, 'note': note, 'proposed_at': now}
-
-
-def _pending_proposal(user_id: str) -> dict | None:
-	"""The user's proposal, or None when none is current. An expired one is
-	dropped here, so an old conversation's values cannot be applied."""
-	proposal = _proposals.get(user_id)
-	if proposal is not None and time.time() - proposal['proposed_at'] > PROPOSAL_TTL:
-		del _proposals[user_id]
-		return None
-	return proposal
 
 
 class _Request:
@@ -377,68 +341,34 @@ async def get_tools(nc: AsyncNextcloudApp):
 				return False
 			raise
 
-	async def write_destructiveness(confirm: bool = False) -> bool:
-		"""Only the confirming call can overwrite the tokens file; a proposal
-		writes nothing."""
-		return confirm and await tokens_file_exists()
+	async def write_destructiveness() -> bool:
+		"""Saving replaces the user's current tokens file when there is one."""
+		return await tokens_file_exists()
 
-	async def write_reversibility(confirm: bool = False):
-		if not confirm:
-			return Reversibility.REVERSIBLE
+	async def write_reversibility():
 		return Reversibility.RECOVERABLE if await tokens_file_exists() else Reversibility.REVERSIBLE
-
-	def write_item_count(confirm: bool = False) -> int:
-		return 1 if confirm else 0
 
 	async def ask_model(task_type: str, task_input: dict) -> str:
 		return (await run_task(nc, task_type, task_input)).output.get('output')
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
-	@destructive_if(write_destructiveness)
-	@reversibility(write_reversibility)
-	@item_count(write_item_count)
-	async def apply_brand_guidelines(file_id: int | None = None, confirm: bool = False) -> str:
+	@read_only
+	async def extract_brand_guidelines(file_id: int) -> str:
 		"""
-		Brand the user's SlidePrepper slide decks from their brand guidelines document or logo, in two steps.
-		Use this when the user shares brand guidelines (a text, markdown or SVG file) or a logo image
-		and wants their generated slide decks to use their brand colors and font.
-		First call (confirm left false): it reads the file, extracts the brand color, a readable text color
-		and the brand font family, validates them and returns them as a PROPOSAL. Nothing is saved yet:
-		show the proposed values to the user and ask them to confirm, and never confirm in the same turn.
-		Confirming call (confirm=true, once the user agreed, for example by replying "apply" or "yes"):
-		it saves the PROPOSED values (not a fresh extraction) as the user's deck branding
-		(SlidePrepper/design-tokens.json in their Files, replacing an existing one). Every future deck
-		then uses them automatically, including scheduled and automated decks.
-		First call proposes, confirm=true applies. Always show the proposed values to the user before
-		confirming. To change the values, call again with a different file_id; the latest proposal wins.
-		It does NOT write CSS, change slide layout or sizes, or theme only a single deck.
+		Read the user's brand guidelines document or logo and return the brand color, a readable
+		text color and the brand font family it states. Use this when the user shares brand
+		guidelines (a text, markdown or SVG file) or a logo image and wants their generated slide
+		decks to use their brand colors and font.
+		It reads the file, extracts the values, validates them and returns them as a PROPOSAL.
+		Nothing is saved: show the proposed values to the user and save them with
+		apply_brand_guidelines, which takes exactly these values as its arguments and is where
+		the user confirms them.
+		It does NOT write CSS, change slide layout or sizes.
 		:param file_id: the Nextcloud file id of the guidelines document or logo image (the number at the end of a link like https://host/f/1234)
-		:param confirm: true to save the branding the user agreed to, without needing a file_id
-		:return: the proposed values awaiting the user's confirmation, the saved branding, or what went wrong
+		:return: the proposed values for the user to confirm, or what went wrong
 		"""
-		user_id = await nc.user
 		files = files_api()
-
-		if confirm:
-			proposal = _pending_proposal(user_id)
-			if proposal is None:
-				return NO_PROPOSAL_YET
-			tokens, note = proposal['tokens'], proposal['note']
-			try:
-				await files.makedirs(TOKENS_FOLDER, exist_ok=True)
-				await files.upload(TOKENS_PATH, json.dumps(tokens, indent=2) + '\n')
-			except Exception as e:  # noqa: BLE001 - reported to the model, the proposal stays confirmable
-				return f'The branding was extracted but could not be saved to {TOKENS_PATH} ({e}).'
-			# Consume exactly what was applied: a proposal made while the write was
-			# underway stays pending for its own confirmation instead of being
-			# dropped here.
-			if _proposals.get(user_id) is proposal:
-				del _proposals[user_id]
-			return success_reply(tokens, note)
-
-		if file_id is None:
-			return f'No brand guidelines file was given, so there is nothing to propose from. {NOT_CHANGED}'
 		try:
 			node = await files.by_id(file_id)
 		except Exception as e:  # noqa: BLE001 - reported to the model, nothing was changed
@@ -454,10 +384,47 @@ async def get_tools(nc: AsyncNextcloudApp):
 			return tokens
 
 		tokens, note = drop_unreadable_text_color(tokens)
-		_remember_proposal(user_id, tokens, note)
-		return proposal_reply(tokens, note)
+		return extraction_reply(tokens, note)
 
-	return [apply_brand_guidelines]
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@always_confirm
+	@destructive_if(write_destructiveness)
+	@reversibility(write_reversibility)
+	@item_count(1)
+	async def apply_brand_guidelines(
+		color: str | None = None, color_text: str | None = None, font_family: str | None = None,
+	) -> str:
+		"""
+		Save the user's SlidePrepper slide deck branding: a brand color, a readable text color
+		and a brand font family, as the user's deck branding (SlidePrepper/design-tokens.json
+		in their Files, replacing an existing one). Every future deck then uses them
+		automatically, including scheduled and automated decks.
+		Pass exactly the values the user agreed to, normally the ones extract_brand_guidelines
+		returned, and leave out a value that was not determined. The user is asked to confirm
+		these values in a dialog before anything is written, so call it right after showing the
+		values: the dialog is where the user agrees or cancels.
+		It does NOT write CSS, change slide layout or sizes, or theme only a single deck.
+		:param color: the brand color as a "#RRGGBB" hex string, used as the slide background
+		:param color_text: a "#RRGGBB" text color that is clearly readable on the brand color
+		:param font_family: the name of the brand typeface family
+		:return: the saved branding, or what went wrong
+		"""
+		try:
+			tokens = validate_brand_tokens({'color': color, 'color_text': color_text, 'font_family': font_family})
+		except BrandTokensError as e:
+			return f'The branding was not saved: {e}. {NOT_CHANGED}'
+		tokens, note = drop_unreadable_text_color(tokens)
+
+		files = files_api()
+		try:
+			await files.makedirs(TOKENS_FOLDER, exist_ok=True)
+			await files.upload(TOKENS_PATH, json.dumps(tokens, indent=2) + '\n')
+		except Exception as e:  # noqa: BLE001 - reported to the model, nothing was written
+			return f'The branding could not be saved to {TOKENS_PATH} ({e}).'
+		return success_reply(tokens, note)
+
+	return [extract_brand_guidelines, apply_brand_guidelines]
 
 
 def get_category_name():
