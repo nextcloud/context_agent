@@ -9,11 +9,17 @@ from ex_app.lib.all_tools.lib.task_processing import run_task
 # Which registered task type(s) can serve each output format. The taskprocessing
 # registry is the authoritative source for this: an app capability alone does
 # not prove that the app's provider registered its task types on this instance.
+# The office_docgen ExApp serves the same inputs (text, target_format) and the
+# same "file" output as richdocuments, so either one can be used. richdocuments
+# is listed first and wins when both are registered.
+TEXT_DOCUMENT_TASK_TYPES = ("richdocuments:text_to_text_document", "office_docgen:text_to_document")
+SPREADSHEET_TASK_TYPES = ("richdocuments:text_to_spreadsheet_document", "office_docgen:text_to_spreadsheet")
+
 FORMAT_TASK_TYPES = {
-    "text document": ("richdocuments:text_to_text_document",),
-    "pdf": ("richdocuments:text_to_text_document",),
-    "spreadsheet": ("richdocuments:text_to_spreadsheet_document",),
-    "excel spreadsheet": ("richdocuments:text_to_spreadsheet_document",),
+    "text document": TEXT_DOCUMENT_TASK_TYPES,
+    "pdf": TEXT_DOCUMENT_TASK_TYPES,
+    "spreadsheet": SPREADSHEET_TASK_TYPES,
+    "excel spreadsheet": SPREADSHEET_TASK_TYPES,
 	"slides": ("marp_slides:slide_deck_generation", "richdocuments:slide_deck_generation"),
 }
 
@@ -34,9 +40,15 @@ def quoted_formats(formats):
     return ", ".join(f'"{name}"' for name in formats[:-1]) + f' and "{formats[-1]}"'
 
 
+def pick_task_type(candidates, tasktypes):
+    """The first candidate task type that is registered on this instance."""
+    return next((task_type for task_type in candidates if task_type in tasktypes), candidates[0])
+
+
 async def get_tools(nc: AsyncNextcloudApp):
     tasktypes = (await nc.ocs("GET", "/ocs/v2.php/taskprocessing/tasktypes"))["types"].keys()
     available_formats = servable_formats(tasktypes)
+    registered_task_types = set(tasktypes)
     if not available_formats:
         # No task type on this instance can generate any of the formats.
         return []
@@ -58,19 +70,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 
         match format:
             case "text document":
-                tasktype = "richdocuments:text_to_text_document"
+                tasktype = pick_task_type(TEXT_DOCUMENT_TASK_TYPES, registered_task_types)
                 task_input = {"text": input, "target_format": "docx"}
 
             case "pdf":
-                tasktype = "richdocuments:text_to_text_document"
+                tasktype = pick_task_type(TEXT_DOCUMENT_TASK_TYPES, registered_task_types)
                 task_input = {"text": input, "target_format": "pdf"}
 
             case "spreadsheet":
-                tasktype = "richdocuments:text_to_spreadsheet_document"
+                tasktype = pick_task_type(SPREADSHEET_TASK_TYPES, registered_task_types)
                 task_input = {"text": input, "target_format": "ods"}
 
             case "excel spreadsheet":
-                tasktype = "richdocuments:text_to_spreadsheet_document"
+                tasktype = pick_task_type(SPREADSHEET_TASK_TYPES, registered_task_types)
                 task_input = {"text": input, "target_format": "xlsx"}
 
             case "slides":
