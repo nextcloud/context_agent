@@ -47,6 +47,8 @@ OLD_TOOL_OUTPUT_MAX_LENGTH = 2000
 
 # Room reserved for the marker that replaces the omitted part
 MARKER_RESERVE = 160
+# Stands in for the list while the rest of a JSON object is serialized around it
+_LIST_PLACEHOLDER = '\0list\0'
 
 
 def _omission_hint(tool_name: str | None, can_refetch: bool) -> str:
@@ -59,21 +61,30 @@ def _omission_hint(tool_name: str | None, can_refetch: bool) -> str:
 
 
 def _truncate_json_list(text: str, max_chars: int, tool_name: str | None, can_refetch: bool) -> str | None:
-	"""Shorten a JSON list by leaving out items, so the result is still valid JSON
+	"""Shorten a JSON list, or the only list in a JSON object, by leaving out items, so the result is still valid JSON
 
-	Returns None if the text is no JSON list or not even a single item fits.
+	Returns None if the text is no such JSON or not even a single item fits.
 	"""
 	try:
 		data = json.loads(text)
 	except (ValueError, TypeError):
 		return None
+	prefix, suffix = '', ''
+	if isinstance(data, dict):
+		list_keys = [key for key, value in data.items() if isinstance(value, list)]
+		if len(list_keys) != 1:
+			return None
+		shell = json.dumps({**data, list_keys[0]: _LIST_PLACEHOLDER}, ensure_ascii=False)
+		prefix, suffix = shell.split(json.dumps(_LIST_PLACEHOLDER), 1)
+		max_chars -= len(prefix) + len(suffix)
+		data = data[list_keys[0]]
 	if not isinstance(data, list) or len(data) < 2:
 		return None
 
 	items = [json.dumps(item, ensure_ascii=False) for item in data]
 	compact = '[' + ', '.join(items) + ']'
 	if len(compact) <= max_chars:
-		return compact
+		return prefix + compact + suffix
 
 	budget = max_chars - MARKER_RESERVE
 	head: list[str] = []
@@ -93,15 +104,16 @@ def _truncate_json_list(text: str, max_chars: int, tool_name: str | None, can_re
 
 	omitted = j - i + 1
 	marker = json.dumps(f'… {omitted} of {len(items)} items omitted{_omission_hint(tool_name, can_refetch)} …', ensure_ascii=False)
-	return '[' + ', '.join(head + [marker] + tail) + ']'
+	return prefix + '[' + ', '.join(head + [marker] + tail) + ']' + suffix
 
 
 def truncate_text(text: str, max_chars: int, tool_name: str | None = None, can_refetch: bool = True) -> str:
 	"""Shorten a text to about max_chars, keeping its beginning and its end
 
-	The end is often where the answer is, e.g. the latest entries of a list. JSON lists
-	are shortened by leaving out whole items. The marker says how much was left out and,
-	given the tool's name, that the model can call the tool again to see all of it.
+	The end is often where the answer is, e.g. the latest entries of a list. JSON lists,
+	also the only list in a JSON object, are shortened by leaving out whole items. The
+	marker says how much was left out and, given the tool's name, that the model can call
+	the tool again to see all of it.
 	With can_refetch=False it says that the result is too large instead, for results
 	that would come back shortened the same way.
 	"""
