@@ -326,8 +326,8 @@ def test_applying_writes_the_given_values_without_asking_the_model():
 	assert _written(files) == {'color': '#0082c9', 'font_family': 'Open Sans'}
 	assert files.made_dirs == [('SlidePrepper', True)]
 	assert nc.scheduled == []  # applying never asks the model
-	assert 'Saved the deck branding' in reply
-	assert 'every future deck' in reply
+	assert 'Saved the slide deck branding' in reply
+	assert 'every future slide deck' in reply
 	assert 'Open Sans' in reply
 
 

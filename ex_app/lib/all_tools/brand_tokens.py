@@ -3,12 +3,12 @@
 """Brand guidelines to SlidePrepper design tokens.
 
 SlidePrepper re-brands its default "nextcloud" theme from a small JSON file in
-the deck owner's Files (SlidePrepper/design-tokens.json): a background color, a
+the user's Files (SlidePrepper/design-tokens.json): a background color, a
 paired text color and a font family name. This tool fills that file from what
 the user already has, a brand guidelines document or a logo, so "here are our
-brand guidelines, brand my decks" ends in a persistent configuration that every
-later deck (scheduled and automated ones included) inherits without any per-deck
-step.
+brand guidelines, brand my slide decks" ends in a persistent configuration
+every later slide deck (scheduled and automated ones included) inherits without
+any extra step.
 
 The model only fills a form. It reads the file and answers three values; those
 values are validated against the design tokens schema before anything is
@@ -56,7 +56,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 from ex_app.lib.all_tools.lib.task_processing import run_task
 
 # Without SlidePrepper there is nothing to brand, so the tool only appears where
-# its deck task type is registered.
+# its slide deck task type is registered.
 SLIDEPREPPER_TASK_TYPE = 'slideprepper:slide_deck_generation'
 VISION_TASK_TYPE = 'core:analyze-images'
 TEXT_TASK_TYPE = 'core:text2text'
@@ -71,8 +71,8 @@ TOKEN_KEYS = ('color', 'color_text', 'font_family')
 _HEX_COLOR_RE = re.compile(r'^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$')
 MAX_FONT_FAMILY_CHARS = 128
 # Quotes and backslash would break out of the CSS string the name lands in,
-# angle brackets would close the <style> element of the HTML deck; braces,
-# semicolon and backtick belong to no family name.
+# angle brackets would close the <style> element of the HTML slide deck;
+# braces, semicolon and backtick belong to no family name.
 FORBIDDEN_FONT_CHARS = frozenset('"\\`<>{};')
 # SlidePrepper warns below this contrast; the tool drops such a text color
 # instead, so SlidePrepper derives a readable black or white one.
@@ -227,13 +227,15 @@ def _values_phrase(tokens: dict) -> str:
 
 def success_reply(tokens: dict, note: str | None) -> str:
 	lines = [
-		f'Saved the deck branding to {TOKENS_PATH}: {_values_phrase(tokens)}.',
-		'It is now active for every future deck this user generates with the default (nextcloud) theme, '
-		'including scheduled and automated decks; no per-deck setup is needed. Values left out keep the '
-		'stock defaults.',
+		f'Saved the slide deck branding to {TOKENS_PATH}: {_values_phrase(tokens)}.',
+		'It is now active for every future slide deck this user generates with the default (nextcloud) '
+		'theme, including scheduled and automated slide decks; no setup per slide deck is needed. '
+		'Values left out keep the stock defaults.',
 	]
 	if 'font_family' in tokens:
-		lines.append('The font is applied by name; if the server does not have it installed, decks fall back to Inter.')
+		lines.append(
+			'The font is applied by name; if the server does not have it installed, slide decks fall back to Inter.'
+		)
 	if note:
 		lines.append(note)
 	lines.append('If the administrator moved or disabled the SlidePrepper design tokens path, this file has no effect.')
@@ -247,20 +249,23 @@ def extraction_reply(tokens: dict, note: str | None) -> str:
 	lines = [
 		f'Extracted from your brand guidelines: {_values_phrase(tokens)}. Nothing has been saved yet.',
 		'Show these values to the user, then save them by calling apply_brand_guidelines with exactly these '
-		'values: the user is asked to confirm them in a dialog, and only a confirmed call writes the deck '
-		f'branding ({TOKENS_PATH}) that every future deck uses automatically, including scheduled and '
-		'automated decks. Leave out a value the guidelines do not state; values left out keep the stock defaults.',
+		'values: the user is asked to confirm them in a dialog, and only a confirmed call writes the '
+		f'slide deck branding ({TOKENS_PATH}) that every future slide deck uses automatically, including '
+		'scheduled and automated slide decks. Leave out a value the guidelines do not state; values left '
+		'out keep the stock defaults.',
 		'If the user asks for other values, pass those to apply_brand_guidelines instead: the user reviews '
 		'whatever is passed in the dialog.',
 	]
 	if 'font_family' in tokens:
-		lines.append('The font is applied by name; if the server does not have it installed, decks fall back to Inter.')
+		lines.append(
+			'The font is applied by name; if the server does not have it installed, slide decks fall back to Inter.'
+		)
 	if note:
 		lines.append(note)
 	return '\n'.join(lines)
 
 
-NOT_CHANGED = 'The deck branding was not changed.'
+NOT_CHANGED = 'The slide deck branding was not changed.'
 
 
 class _Request:
@@ -397,14 +402,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 	) -> str:
 		"""
 		Save the user's SlidePrepper slide deck branding: a brand color, a readable text color
-		and a brand font family, as the user's deck branding (SlidePrepper/design-tokens.json
-		in their Files, replacing an existing one). Every future deck then uses them
-		automatically, including scheduled and automated decks.
+		and a brand font family, as the user's slide deck branding (SlidePrepper/design-tokens.json
+		in their Files, replacing an existing one). Every future slide deck then uses them
+		automatically, including scheduled and automated slide decks.
 		Pass exactly the values the user agreed to, normally the ones extract_brand_guidelines
 		returned, and leave out a value that was not determined. The user is asked to confirm
 		these values in a dialog before anything is written, so call it right after showing the
 		values: the dialog is where the user agrees or cancels.
-		It does NOT write CSS, change slide layout or sizes, or theme only a single deck.
+		It does NOT write CSS, change slide layout or sizes, or theme only a single slide deck.
 		:param color: the brand color as a "#RRGGBB" hex string, used as the slide background
 		:param color_text: a "#RRGGBB" text color that is clearly readable on the brand color
 		:param font_family: the name of the brand typeface family
