@@ -147,6 +147,13 @@ def _guide_files(text='Primary color: Ocean #0082C9. Typeface: Open Sans.', mime
 	)
 
 
+def _existing_tokens_files(raw):
+	"""Files with a tokens file already in place, holding the given bytes or document."""
+	files = _FakeFiles(existing_paths={brand_tokens.TOKENS_PATH})
+	files.contents[TOKENS_FILE_ID] = raw if isinstance(raw, bytes) else json.dumps(raw).encode()
+	return files
+
+
 def _written(files):
 	((path, content),) = files.uploads
 	assert path == 'SlidePrepper/design-tokens.json'
@@ -198,8 +205,10 @@ def test_empty_and_non_object_documents_are_rejected():
 
 
 def test_the_mirror_matches_slideprepper_v1():
-	# SlidePrepper's marp_slides/design_tokens.py pins the same values on its side.
+	# SlidePrepper's marp_slides/design_tokens.py pins the same values on its side:
+	# its TOKEN_KEYS is this tool's TOKEN_KEYS plus what it only carries over.
 	assert brand_tokens.TOKEN_KEYS == ('color', 'color_text', 'font_family')
+	assert brand_tokens.CARRIED_OVER_KEYS == ('scrim_opacity',)
 	assert brand_tokens.MAX_FONT_FAMILY_CHARS == 128
 	assert frozenset('"\\`<>{};') == brand_tokens.FORBIDDEN_FONT_CHARS
 	assert brand_tokens.WCAG_LARGE_TEXT_CONTRAST_FLOOR == 3.0
@@ -366,6 +375,39 @@ def test_upload_carries_exactly_the_validated_json():
 	assert path == brand_tokens.TOKENS_PATH
 	assert content.endswith('\n')
 	assert json.loads(content) == {'color': '#aabbcc', 'color_text': '#000000', 'font_family': 'Atkinson Hyperlegible'}
+
+
+def test_applying_keeps_the_settings_it_does_not_fill_in():
+	# the three values the model fills in are replaced; the rest of the file is the user's
+	files = _existing_tokens_files({'color': '#111111', 'font_family': 'Old Font', 'scrim_opacity': 0.4})
+	reply = _apply(_FakeNextcloudApp(), files, color='#0082C9')
+	assert _written(files) == {'scrim_opacity': 0.4, 'color': '#0082c9'}
+	assert 'Kept from the existing file: scrim_opacity' in reply
+
+
+def test_applying_drops_keys_slideprepper_does_not_accept():
+	# SlidePrepper ignores a file with an unknown key, so keeping it would report a save that never takes effect
+	files = _existing_tokens_files({'color': '#111111', 'css': 'body{}'})
+	_apply(_FakeNextcloudApp(), files, color='#0082C9')
+	assert _written(files) == {'color': '#0082c9'}
+
+
+def test_applying_over_an_unparseable_file_starts_afresh():
+	for raw in (b'not json', b'[1, 2]', b'"text"'):
+		files = _existing_tokens_files(raw)
+		reply = _apply(_FakeNextcloudApp(), files, color='#0082C9')
+		assert _written(files) == {'color': '#0082c9'}
+		assert 'Kept from' not in reply
+
+
+def test_an_existing_file_that_cannot_be_read_is_not_written_over():
+	# a failed read must not turn into a save that silently drops the user's settings
+	files = _existing_tokens_files({'scrim_opacity': 0.4})
+	files.fail_download = NextcloudException(500, 'dav down')
+	reply = _apply(_FakeNextcloudApp(), files, color='#0082C9')
+	assert files.uploads == []
+	assert 'could not be saved' in reply
+	assert 'not changed' in reply
 
 
 def test_the_write_uses_the_impersonated_files_api_and_the_pinned_path():

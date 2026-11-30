@@ -26,8 +26,8 @@ because creating the file destroys nothing and would otherwise run unasked. A
 hallucinated or wrong extraction therefore stops at that dialog, and what is
 written is what the user saw there.
 
-The schema below MIRRORS SlidePrepper's marp_slides/design_tokens.py (key set,
-color shapes, font name length and forbidden characters). The two apps ship
+The schema below MIRRORS SlidePrepper's marp_slides/design_tokens.py (the keys
+the model fills in, color shapes, font name length and forbidden characters). The two apps ship
 separately and SlidePrepper publishes no schema endpoint, so the tool carries
 its own copy; SlidePrepper pins its side of the contract in its test suite, so a
 schema change there names this mirror. Whatever slips through anyway still
@@ -66,8 +66,11 @@ TEXT_TASK_TYPE = 'core:text2text'
 TOKENS_FOLDER = 'SlidePrepper'
 TOKENS_PATH = f'{TOKENS_FOLDER}/design-tokens.json'
 
-# --- Mirror of the v1 schema of SlidePrepper's design-tokens.json ---
+# --- The part of the v1 schema of SlidePrepper's design-tokens.json the model fills in ---
 TOKEN_KEYS = ('color', 'color_text', 'font_family')
+# What SlidePrepper accepts on top of those is the user's own setting, not something the
+# model fills in, so saving carries it over from the existing file.
+CARRIED_OVER_KEYS = ('scrim_opacity',)
 _HEX_COLOR_RE = re.compile(r'^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$')
 MAX_FONT_FAMILY_CHARS = 128
 # Quotes and backslash would break out of the CSS string the name lands in,
@@ -225,7 +228,7 @@ def _values_phrase(tokens: dict) -> str:
 	return ', '.join(values)
 
 
-def success_reply(tokens: dict, note: str | None) -> str:
+def success_reply(tokens: dict, note: str | None, carried_over=()) -> str:
 	lines = [
 		f'Saved the slide deck branding to {TOKENS_PATH}: {_values_phrase(tokens)}.',
 		'It is now active for every future slide deck this user generates with the default (nextcloud) '
@@ -238,6 +241,8 @@ def success_reply(tokens: dict, note: str | None) -> str:
 		)
 	if note:
 		lines.append(note)
+	if carried_over:
+		lines.append(f'Kept from the existing file: {", ".join(carried_over)}.')
 	lines.append(
 			'If the administrator moved or disabled the file on the SlidePrepper side (its '
 			'SLIDEPREPPER_DESIGN_TOKENS_PATH setting), this file has no effect.'
@@ -356,6 +361,28 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def write_reversibility():
 		return Reversibility.RECOVERABLE if await tokens_file_exists() else Reversibility.REVERSIBLE
 
+	async def carried_over_settings() -> dict:
+		"""The settings of an existing tokens file that this tool does not fill in.
+
+		Saving replaces the file, so the user's own settings in it are read first
+		and written back as they were. A file SlidePrepper cannot parse had no
+		effect before and is not carried over: it is replaced outright."""
+		try:
+			node = await files_api().by_path(TOKENS_PATH)
+		except NextcloudException as e:
+			if e.status_code == 404:
+				return {}
+			raise
+		if node is None:
+			return {}
+		try:
+			existing = json.loads(await files_api().download(node))
+		except ValueError:  # noqa: BLE001 - not JSON: replaced outright, see above
+			return {}
+		if not isinstance(existing, dict):
+			return {}
+		return {key: existing[key] for key in CARRIED_OVER_KEYS if key in existing}
+
 	async def ask_model(task_type: str, task_input: dict) -> str:
 		return (await run_task(nc, task_type, task_input)).output.get('output')
 
@@ -426,11 +453,13 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 		files = files_api()
 		try:
+			carried_over = await carried_over_settings()
 			await files.makedirs(TOKENS_FOLDER, exist_ok=True)
-			await files.upload(TOKENS_PATH, json.dumps(tokens, indent=2) + '\n')
+			document = {**carried_over, **tokens}
+			await files.upload(TOKENS_PATH, json.dumps(document, indent=2) + '\n')
 		except Exception as e:  # noqa: BLE001 - reported to the model, nothing was written
-			return f'The branding could not be saved to {TOKENS_PATH} ({e}).'
-		return success_reply(tokens, note)
+			return f'The branding could not be saved to {TOKENS_PATH} ({e}). {NOT_CHANGED}'
+		return success_reply(tokens, note, tuple(carried_over))
 
 	return [extract_brand_guidelines, apply_brand_guidelines]
 
