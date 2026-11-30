@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Brand guidelines to SlidePrepper design tokens.
+"""Brand guidelines to SlidePrepper's slide deck branding file.
 
 SlidePrepper re-brands its default "nextcloud" theme from a small JSON file in
 the user's Files (SlidePrepper/design-tokens.json): a background color, a
@@ -11,7 +11,7 @@ every later slide deck (scheduled and automated ones included) inherits without
 any extra step.
 
 The model only fills a form. It reads the file and answers three values; those
-values are validated against the design tokens schema before anything is
+values are validated against the schema of that file before anything is
 written, so neither the model nor the (untrusted) guidelines document can put
 CSS, layout or anything else into the theme. Geometry is not even representable
 in the schema.
@@ -66,7 +66,7 @@ TEXT_TASK_TYPE = 'core:text2text'
 TOKENS_FOLDER = 'SlidePrepper'
 TOKENS_PATH = f'{TOKENS_FOLDER}/design-tokens.json'
 
-# --- Mirror of SlidePrepper's design tokens v1 schema ---
+# --- Mirror of the v1 schema of SlidePrepper's design-tokens.json ---
 TOKEN_KEYS = ('color', 'color_text', 'font_family')
 _HEX_COLOR_RE = re.compile(r'^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$')
 MAX_FONT_FAMILY_CHARS = 128
@@ -103,7 +103,7 @@ RETRY_SUFFIX = '\n\nYour previous reply was rejected: {error}. Reply again with 
 
 
 class BrandTokensError(ValueError):
-	"""Model output that does not fit the design tokens schema; the message names the problem."""
+	"""Model output that does not fit the branding file's schema; the message names the problem."""
 
 
 def _normalize_color(value, key: str) -> str:
@@ -238,7 +238,10 @@ def success_reply(tokens: dict, note: str | None) -> str:
 		)
 	if note:
 		lines.append(note)
-	lines.append('If the administrator moved or disabled the SlidePrepper design tokens path, this file has no effect.')
+	lines.append(
+			'If the administrator moved or disabled the file on the SlidePrepper side (its '
+			'SLIDEPREPPER_DESIGN_TOKENS_PATH setting), this file has no effect.'
+		)
 	return '\n'.join(lines)
 
 
