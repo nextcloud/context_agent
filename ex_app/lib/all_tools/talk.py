@@ -101,19 +101,6 @@ def is_user(actor_type, actor_id, user_id: str) -> bool:
 	return actor_type == 'users' and actor_id == user_id
 
 
-def _cut_at_second(messages: list, n_messages: int) -> list:
-	"""
-	The newest n_messages of messages, cut so that no second is split, as the next call continues before
-	the oldest returned second: fewer, or if all of them share one second, every message of that second.
-	messages must hold all messages of the second at the cut.
-	"""
-	last_second = messages[n_messages - 1]['timestamp']
-	if messages[n_messages]['timestamp'] != last_second:
-		return messages[:n_messages]
-	whole_seconds = [m for m in messages[:n_messages] if m['timestamp'] != last_second]
-	return whole_seconds or [m for m in messages if m['timestamp'] == last_second]
-
-
 async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, int | None]:
 	"""
 	Up to a page of messages older than last_known (the newest without it), newest first,
@@ -136,38 +123,29 @@ async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, i
 	return response.json()['ocs']['data'], int(last_given) if last_given else None
 
 
-async def _messages_between(nc, token: str, since: int | None, before: int | None, n_messages: int) -> tuple[list, bool]:
+async def _messages_between(
+	nc, token: str, since: int | None, before: int | None, before_id: int | None, n_messages: int,
+) -> tuple[list, int | None]:
 	"""
-	The messages with since < timestamp < before, newest first. Returns about n_messages of them,
-	see _cut_at_second, and whether more were there.
+	At most n_messages of the messages with since < timestamp < before and an id below before_id,
+	newest first, and the before_id to continue from if more may match, else None.
 	"""
 	messages = []
-	last_known = None
+	last_known = before_id
 	for _ in range(MAX_HISTORY_PAGES):
 		page, last_known = await _history_page(nc, token, last_known)
 		reached_since = False
 		for message in page:
-			if before is not None and message['timestamp'] >= before:
-				continue
 			if since is not None and message['timestamp'] <= since:
+				# Talk orders by id, not by time, so the rest of the page is still checked
 				reached_since = True
-				break
-			messages.append(message)
-		# done once there are more than n_messages and all messages of the second at the cut are here
-		if len(messages) > n_messages and messages[-1]['timestamp'] < messages[n_messages - 1]['timestamp']:
-			return _cut_at_second(messages, n_messages), True
+			elif before is None or message['timestamp'] < before:
+				if len(messages) == n_messages:
+					return messages, messages[-1]['id']
+				messages.append(message)
 		if reached_since or last_known is None:
-			if len(messages) > n_messages:
-				return _cut_at_second(messages, n_messages), True
-			return messages, False
-	if not messages:
-		raise ValueError(
-			f"More than {MAX_HISTORY_PAGES * TALK_PAGE_SIZE} messages of this conversation are newer than before; "
-			"use a later before"
-		)
-	# the next call continues before the oldest second, so leave it out unless it is all there is
-	oldest = messages[-1]['timestamp']
-	return [m for m in messages if m['timestamp'] != oldest] or messages, True
+			return messages, None
+	return messages, last_known
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -259,6 +237,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		n_messages: int = 30,
 		since: Optional[str] = None,
 		before: Optional[str] = None,
+		before_id: Optional[int] = None,
 	):
 		"""
 		List messages of a conversation in the Nextcloud Talk app, newest first.
@@ -268,7 +247,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:param since: Optional ISO datetime; only list messages sent after it.
 			Without a UTC offset it is read in the user's timezone.
 		:param before: Optional ISO datetime; only list messages sent before it.
-			Pass next_before of a truncated result to get the next, older messages.
+		:param before_id: Optional message id; only list messages older than it.
+			Pass next_before_id of a truncated result to get the next, older messages.
 		:return: the conversation name, its type, the user's id (you_are), and messages, each with:
 			id (needed for reactions and replies);
 			timestamp, and sent_at: the same time in the user's timezone;
@@ -280,20 +260,21 @@ async def get_tools(nc: AsyncNextcloudApp):
 			reply_to_you: true if it replies to a message of the user;
 			objects: shared files, polls (type talk-poll), deck cards and locations with their ids, if any;
 			is_replyable and reactions.
-			With since or before, also truncated: true if more messages match than were returned,
-			and next_before: if truncated, the before to pass for the older ones.
+			With since, before or before_id, also truncated: true if more messages may match than were returned,
+			and next_before_id: if truncated, the before_id to pass for the older ones.
 		"""
 		conversations = await nc.talk.get_user_conversations()
 		conversation = {conv.display_name: conv for conv in conversations}[conversation_name]
 		user_id = await nc.user
 		tz_name = await user_timezone_async(nc)
 		tz = profile_timezone(tz_name) or pytz.utc
-		truncated = None
-		if since or before:
+		paged = bool(since or before or before_id is not None)
+		next_before_id = None
+		if paged:
 			start = since_timestamp('since', since, tz_name) if since else None
 			end = since_timestamp('before', before, tz_name) if before else None
 			n_messages = min(max(n_messages, 1), TALK_PAGE_SIZE)
-			raw, truncated = await _messages_between(nc, conversation.token, start, end, n_messages)
+			raw, next_before_id = await _messages_between(nc, conversation.token, start, end, before_id, n_messages)
 			messages = [TalkMessage(m) for m in raw]
 		else:
 			messages = await nc.talk.receive_messages(conversation, False, n_messages)
@@ -325,10 +306,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'you_are': user_id,
 			'messages': [to_dict(m) for m in messages],
 		}
-		if truncated is not None:
-			result['truncated'] = truncated
-			if truncated and messages:
-				result['next_before'] = result['messages'][-1]['sent_at']
+		if paged:
+			result['truncated'] = next_before_id is not None
+			if next_before_id is not None:
+				result['next_before_id'] = next_before_id
 		return json.dumps(result)
 
 	# --- Reactions ---

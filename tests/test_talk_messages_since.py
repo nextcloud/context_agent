@@ -143,7 +143,7 @@ def test_without_since_lists_as_before_with_sent_at():
 	nc = _FakeAsyncNc('Europe/Berlin', _history(NOV_24_0730_UTC, NOV_24_0730_UTC + 60))
 	result = _call(nc, n_messages=5)
 	assert _ids(result) == [2, 1], result
-	assert 'truncated' not in result and 'next_before' not in result, result
+	assert 'truncated' not in result and 'next_before_id' not in result, result
 	assert result['messages'][1]['sent_at'] == '2026-11-24T08:30:00+01:00', result
 	assert nc.requests == [], 'without since the history is not paged'
 
@@ -152,7 +152,7 @@ def test_since_is_exclusive():
 	nc = _FakeAsyncNc('UTC', _history(NOV_24_0730_UTC - 1, NOV_24_0730_UTC, NOV_24_0730_UTC + 1))
 	result = _call(nc, since=_iso(NOV_24_0730_UTC))
 	assert _ids(result) == [3], result
-	assert result['truncated'] is False and 'next_before' not in result, result
+	assert result['truncated'] is False and 'next_before_id' not in result, result
 
 
 def test_naive_since_is_read_in_the_users_timezone():
@@ -214,30 +214,38 @@ def test_truncated_paging_returns_every_message_once():
 	for n_messages in (1, 5, 30, 200):
 		nc = _FakeAsyncNc('UTC', _history(*timestamps))
 		seen = []
-		before = None
+		before_id = None
 		while True:
-			result = _call(nc, since=_iso(NOV_24_0730_UTC - 1), before=before, n_messages=n_messages)
+			result = _call(nc, since=_iso(NOV_24_0730_UTC - 1), before_id=before_id, n_messages=n_messages)
+			assert len(result['messages']) <= n_messages, (n_messages, len(result['messages']))
 			seen.extend(_ids(result))
 			if not result['truncated']:
 				break
-			before = result['next_before']
-			assert before == result['messages'][-1]['sent_at'], result
+			before_id = result['next_before_id']
+			assert before_id == result['messages'][-1]['id'], result
 		assert sorted(seen) == list(range(1, 451)), (n_messages, len(seen), len(set(seen)))
 		assert len(seen) == len(set(seen)), n_messages
 
 
-def test_batch_is_cut_between_seconds():
-	nc = _FakeAsyncNc('UTC', _history(NOV_24_0730_UTC, NOV_24_0730_UTC + 1, NOV_24_0730_UTC + 1, NOV_24_0730_UTC + 2))
-	result = _call(nc, since=_iso(NOV_24_0730_UTC - 1), n_messages=2)
-	assert _ids(result) == [4], result
-	assert result['truncated'] is True and result['next_before'] == _iso(NOV_24_0730_UTC + 2), result
+def test_one_second_with_more_messages_than_asked_for_is_split():
+	nc = _FakeAsyncNc('UTC', _history(NOV_24_0730_UTC, *[NOV_24_0730_UTC + 1] * 1500))
+	result = _call(nc, since=_iso(NOV_24_0730_UTC - 1), n_messages=30)
+	assert _ids(result) == list(range(1501, 1471, -1)), result
+	assert result['truncated'] is True and result['next_before_id'] == 1472, result
 
 
-def test_one_second_with_more_messages_than_asked_for_is_returned_whole():
-	nc = _FakeAsyncNc('UTC', _history(NOV_24_0730_UTC, *[NOV_24_0730_UTC + 1] * 4))
-	result = _call(nc, since=_iso(NOV_24_0730_UTC - 1), n_messages=2)
-	assert _ids(result) == [5, 4, 3, 2], result
-	assert result['truncated'] is True and result['next_before'] == _iso(NOV_24_0730_UTC + 1), result
+def test_before_id_alone_lists_older_messages():
+	nc = _FakeAsyncNc('UTC', _history(NOV_24_0730_UTC, NOV_24_0730_UTC + 1, NOV_24_0730_UTC + 2))
+	result = _call(nc, before_id=3)
+	assert _ids(result) == [2, 1] and result['truncated'] is False, result
+	assert nc.requests[0]['lastKnownMessageId'] == 3, nc.requests
+
+
+def test_message_with_an_earlier_timestamp_does_not_hide_newer_ones():
+	# Talk orders by id; message 3 carries an older time (e.g. a federated message with the remote clock)
+	nc = _FakeAsyncNc('UTC', _history(NOV_24_0730_UTC, NOV_24_0730_UTC + 10, NOV_24_0730_UTC - 100, NOV_24_0730_UTC + 20))
+	result = _call(nc, since=_iso(NOV_24_0730_UTC + 5))
+	assert _ids(result) == [4, 2] and result['truncated'] is False, result
 
 
 def test_n_messages_is_capped_at_a_page():
@@ -246,15 +254,16 @@ def test_n_messages_is_capped_at_a_page():
 	assert len(result['messages']) == 200 and result['truncated'] is True, len(result['messages'])
 
 
-def test_before_too_far_back_is_an_error():
+def test_before_far_back_continues_where_paging_stopped():
 	pages, talk.MAX_HISTORY_PAGES = talk.MAX_HISTORY_PAGES, 2
 	try:
 		nc = _FakeAsyncNc('UTC', _history(*range(NOV_24_0730_UTC, NOV_24_0730_UTC + 500)))
-		_call(nc, before=_iso(NOV_24_0730_UTC + 10))
-	except ValueError as e:
-		assert 'More than 400 messages' in str(e), e
-	else:
-		raise AssertionError('expected a ValueError')
+		result = _call(nc, before=_iso(NOV_24_0730_UTC + 10))
+		assert result['messages'] == [] and result['truncated'] is True, result
+		# the 400 newer messages were looked at already, the next call starts below them
+		assert result['next_before_id'] == 101, result
+		result = _call(nc, before=_iso(NOV_24_0730_UTC + 10), before_id=101)
+		assert _ids(result) == list(range(10, 0, -1)) and result['truncated'] is False, result
 	finally:
 		talk.MAX_HISTORY_PAGES = pages
 
