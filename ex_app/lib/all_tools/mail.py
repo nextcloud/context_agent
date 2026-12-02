@@ -1,18 +1,24 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from asyncio import sleep
+from datetime import datetime
 from html.parser import HTMLParser
+from typing import Optional
 
+import pytz
 from niquests import ConnectionError, Timeout
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.logger import log
 
 BLOCK_TAGS = {'p', 'div', 'br', 'tr', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'table', 'hr'}
 SKIPPED_TAGS = {'style', 'script', 'head', 'title'}
+# Mail's OCS listMessages returns at most 100 messages per request
+MAIL_PAGE_SIZE = 100
 
 
 class _HtmlToText(HTMLParser):
@@ -46,6 +52,84 @@ def html_to_text(html: str) -> str:
 	while '\n\n\n' in text:
 		text = text.replace('\n\n\n', '\n\n')
 	return text.strip()
+
+
+def _with_received_at(messages: list, tz) -> list:
+	"""Add when the mail server received each message, in tz, next to the Unix timestamp Mail sends."""
+	for message in messages:
+		if message.get('dateInt'):
+			message['received_at'] = datetime.fromtimestamp(message['dateInt'], tz).isoformat()
+	return messages
+
+
+def _cut_at_second(messages: list, n_mails: int) -> list:
+	"""
+	The newest n_mails of messages, cut so that no second is split, as the next call continues before
+	the oldest returned second: fewer, or if all of them share one second, every mail of that second.
+	messages must hold all mails of the second at the cut.
+	"""
+	last_second = messages[n_mails - 1]['dateInt']
+	if messages[n_mails]['dateInt'] != last_second:
+		return messages[:n_mails]
+	whole_seconds = [m for m in messages[:n_mails] if m['dateInt'] != last_second]
+	return whole_seconds or [m for m in messages if m['dateInt'] == last_second]
+
+
+async def _list_single_mails(
+	nc, folder_id: int, start: int | None, before: int | None, n_mails: int
+) -> tuple[list, bool, bool]:
+	"""
+	The mails of a folder with start <= sent_at < before, newest first, each reply of a thread separately.
+	Returns about n_mails of them, see _cut_at_second, whether more were there, and whether mails of the
+	oldest second may be missing because more than a page of mails share it.
+	"""
+	messages = []
+	seen = set()
+	cursor = before
+	# one more than asked for tells whether there are more
+	limit = min(n_mails + 1, MAIL_PAGE_SIZE)
+	while True:
+		params = {'limit': limit, 'view': 'singleton'}
+		if start is not None:
+			params['filter'] = f'start:{start}'
+		if cursor is not None:
+			params['cursor'] = cursor
+		page = await nc.ocs('GET', f'/ocs/v2.php/apps/mail/ocs/mailboxes/{folder_id}/messages', json=params)
+		new = [m for m in page if m.get('databaseId') not in seen]
+		seen.update(m.get('databaseId') for m in new)
+		messages.extend(new)
+		exhausted = len(page) < limit
+		# done once there are more than n_mails and all mails of the second at the cut are here
+		if len(messages) > n_mails and (exhausted or messages[-1]['dateInt'] < messages[n_mails - 1]['dateInt']):
+			kept = _cut_at_second(messages, n_mails)
+			return kept, len(kept) < len(messages) or not exhausted, False
+		if exhausted:
+			return messages, False, False
+		if not new:
+			# a whole page of mails shares one second, the cursor can't reach the rest of them
+			return messages, True, True
+		# Mail's cursor is exclusive (sent_at < cursor); +1 also returns the other mails of the oldest second
+		cursor = min(m['dateInt'] for m in page) + 1
+		limit = MAIL_PAGE_SIZE
+
+
+async def _list_mails_between(nc, folder_id: int, start: int | None, before: int | None, n_mails: int, tz) -> dict:
+	"""list_mails with since or before, see its docstring"""
+	n_mails = min(max(n_mails, 1), MAIL_PAGE_SIZE)
+	messages, truncated, incomplete = await _list_single_mails(nc, folder_id, start, before, n_mails)
+	result = {'mails': _with_received_at(messages, tz), 'truncated': truncated}
+	if truncated and messages:
+		result['next_before'] = messages[-1].get('received_at')
+	if incomplete:
+		result['missing'] = (
+			f"{MAIL_PAGE_SIZE} or more mails were received at {result['next_before']}; "
+			f"Mail lists only {MAIL_PAGE_SIZE} of one second, so others of that second may be missing"
+		)
+		await log(
+			nc, LogLvl.WARNING,
+			f"list_mails: {MAIL_PAGE_SIZE} or more mails share one second in folder {folder_id}, some may be missing",
+		)
+	return result
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -112,14 +196,31 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_mails(folder_id: int, n_mails: int = 30):
+	async def list_mails(folder_id: int, n_mails: int = 30, since: Optional[str] = None, before: Optional[str] = None):
 		"""
-		Lists all messages in a mailbox folder
+		Lists all messages in a mailbox folder, newest first
 		:param folder_id: The id of the folder to list as integer, obtainable via get_mail_folder_list
-		:param n_mails: The number of mails to receive. Optional, default is 30
-		:return: a list of mails/messages, including timestamps
+		:param n_mails: The number of mails to receive (at most 100). Optional, default is 30
+		:param since: Optional ISO datetime; only list mails the mail server received after it, each reply of a
+			thread separately. Without a UTC offset it is read in the user's timezone.
+		:param before: Optional ISO datetime; only list mails the mail server received before it, each reply of a
+			thread separately. Pass next_before of a truncated result to get the next, older mails.
+		:return: a list of mails/messages, each with received_at: when the mail server received it,
+			in the user's timezone. With since or before: {mails: that list, truncated: true if more mails
+			match than were returned, next_before: if truncated, the before to pass for the older ones,
+			missing: only if Mail could not list all mails received in one second}.
+			If the result is too large to be shown in full, call again with a smaller n_mails.
 		"""
-		return await nc.ocs('GET', f'/ocs/v2.php/apps/mail/ocs/mailboxes/{folder_id}/messages', json={'limit': n_mails})
+		tz_name = await user_timezone_async(nc)
+		tz = profile_timezone(tz_name) or pytz.utc
+		if since or before:
+			start = since_timestamp("since", since, tz_name) + 1 if since else None
+			end = since_timestamp("before", before, tz_name) if before else None
+			return await _list_mails_between(nc, folder_id, start, end, n_mails, tz)
+		messages = await nc.ocs(
+			'GET', f'/ocs/v2.php/apps/mail/ocs/mailboxes/{folder_id}/messages', json={'limit': n_mails}
+		)
+		return _with_received_at(messages, tz)
 
 
 	@tool

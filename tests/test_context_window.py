@@ -74,6 +74,24 @@ def test_truncate_json_list_stays_valid():
     assert "items omitted" in marker
 
 
+def test_truncate_json_object_with_one_list_stays_valid():
+    data = {"mails": [{"id": i, "title": f"item {i}"} for i in range(500)], "truncated": True}
+    truncated = truncate_text(json.dumps(data), 2000, "lookup")
+    assert len(truncated) <= 2000
+    parsed = json.loads(truncated)
+    assert parsed["truncated"] is True
+    assert parsed["mails"][0] == data["mails"][0]
+    assert parsed["mails"][-1] == data["mails"][-1]
+    marker = next(item for item in parsed["mails"] if isinstance(item, str))
+    assert "items omitted" in marker
+
+
+def test_truncate_json_object_with_several_lists_is_cut_as_text():
+    data = {"a": list(range(500)), "b": list(range(500))}
+    truncated = truncate_text(json.dumps(data), 1000, "lookup")
+    assert "characters omitted" in truncated
+
+
 def test_split_turns():
     messages = tool_turn(1, "x") + tool_turn(2, "y")
     turns = split_turns(messages)
