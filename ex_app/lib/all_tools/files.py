@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import xml.etree.ElementTree as ET
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -38,6 +38,11 @@ def _validate_path(path: str) -> str:
 		if segment in ('.', '..'):
 			raise ValueError(f'Invalid path (traversal not allowed): {path!r}')
 	return path
+
+
+def _destination_url(nc: AsyncNextcloudApp, user_id: str, path: str) -> str:
+	"""The Destination header of a DAV MOVE or COPY: headers are not escaped for us, and must be ASCII."""
+	return f"{nc.app_cfg.endpoint}/remote.php/dav/files/{quote(user_id, safe='')}/{quote(path.lstrip('/'))}"
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -243,8 +248,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def move_file(source_path: str, destination_path: str):
 		"""
 		Move or rename a file or folder
-		:param source_path: the current path of the file/folder
-		:param destination_path: the new path for the file/folder
+		:param source_path: the current path of the file/folder (not URL-encoded)
+		:param destination_path: the new path for the file/folder (not URL-encoded)
 		:return: success confirmation
 		"""
 		_validate_path(source_path)
@@ -252,7 +257,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
 		response = await nc_dav_request(nc, 'MOVE', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{source_path}", headers={
-			"Destination": f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{destination_path}",
+			"Destination": _destination_url(nc, user_id, destination_path),
 		})
 
 		response.raise_for_status()
@@ -266,8 +271,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def copy_file(source_path: str, destination_path: str):
 		"""
 		Copy a file or folder
-		:param source_path: the path of the file/folder to copy
-		:param destination_path: the destination path
+		:param source_path: the path of the file/folder to copy (not URL-encoded)
+		:param destination_path: the destination path (not URL-encoded)
 		:return: success confirmation
 		"""
 		_validate_path(source_path)
@@ -275,7 +280,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
 		response = await nc_dav_request(nc, 'COPY', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{source_path}", headers={
-			"Destination": f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{destination_path}",
+			"Destination": _destination_url(nc, user_id, destination_path),
 		})
 
 		response.raise_for_status()
