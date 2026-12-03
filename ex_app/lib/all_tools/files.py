@@ -40,8 +40,8 @@ def _validate_path(path: str) -> str:
 	return path
 
 
-def _destination_url(nc: AsyncNextcloudApp, user_id: str, path: str) -> str:
-	"""The Destination header of a DAV MOVE or COPY: headers are not escaped for us, and must be ASCII."""
+def _dav_file_url(nc: AsyncNextcloudApp, user_id: str, path: str) -> str:
+	"""The user's DAV URL of a path, escaped: `#`, `?` and `%` stay in the name, and it is ASCII for headers."""
 	return f"{nc.app_cfg.endpoint}/remote.php/dav/files/{quote(user_id, safe='')}/{quote(path.lstrip('/'))}"
 
 
@@ -123,7 +123,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(file_path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
-		response = await nc_dav_request(nc, 'GET', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{file_path}", headers={
+		response = await nc_dav_request(nc, 'GET', _dav_file_url(nc, user_id, file_path), headers={
 			"Content-Type": "application/json",
 		})
 
@@ -213,7 +213,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
-		response = await nc_dav_request(nc, 'PUT', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{path}", headers={
+		response = await nc_dav_request(nc, 'PUT', _dav_file_url(nc, user_id, path), headers={
 			"Content-Type": "text/plain",
 		}, data=content)
 
@@ -233,7 +233,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
-		response = await nc_dav_request(nc, 'MKCOL', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{path}", headers={
+		response = await nc_dav_request(nc, 'MKCOL', _dav_file_url(nc, user_id, path), headers={
 			"Content-Type": "application/json",
 		})
 
@@ -256,8 +256,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(destination_path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
-		response = await nc_dav_request(nc, 'MOVE', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{source_path}", headers={
-			"Destination": _destination_url(nc, user_id, destination_path),
+		response = await nc_dav_request(nc, 'MOVE', _dav_file_url(nc, user_id, source_path), headers={
+			"Destination": _dav_file_url(nc, user_id, destination_path),
 		})
 
 		response.raise_for_status()
@@ -279,8 +279,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(destination_path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
-		response = await nc_dav_request(nc, 'COPY', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{source_path}", headers={
-			"Destination": _destination_url(nc, user_id, destination_path),
+		response = await nc_dav_request(nc, 'COPY', _dav_file_url(nc, user_id, source_path), headers={
+			"Destination": _dav_file_url(nc, user_id, destination_path),
 		})
 
 		response.raise_for_status()
@@ -368,7 +368,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		propfind_response = await nc_dav_request(
 			nc,
 			'PROPFIND',
-			f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{source_path.lstrip('/')}",
+			_dav_file_url(nc, user_id, source_path),
 			headers={"Content-Type": "application/xml; charset=utf-8", "Depth": "0"},
 			data=propfind_body,
 		)
@@ -405,7 +405,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
-		response = await nc_dav_request(nc, 'DELETE', f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{path}", headers={
+		response = await nc_dav_request(nc, 'DELETE', _dav_file_url(nc, user_id, path), headers={
 			"Content-Type": "application/json",
 		})
 
