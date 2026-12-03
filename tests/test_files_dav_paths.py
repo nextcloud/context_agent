@@ -44,6 +44,7 @@ class _FakeResponse:
 	def __init__(self, status_code=200, text=''):
 		self.status_code = status_code
 		self.text = text
+		self.headers = {}
 
 	def raise_for_status(self):
 		pass

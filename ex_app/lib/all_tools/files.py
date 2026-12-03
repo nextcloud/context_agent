@@ -25,6 +25,8 @@ from ex_app.lib.all_tools.lib.files import (
 	get_file_content_from_int_link,
 	get_file_id_by_path as resolve_file_id_by_path,
 	get_file_id_from_file_url,
+	is_parseable,
+	parse_file_text,
 	trash_enabled,
 )
 from ex_app.lib.all_tools.lib.session import nc_dav_request
@@ -115,9 +117,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@read_only
 	async def get_file_content(file_path: str):
 		"""
-		Get the content of a nextcloud-internal file of the current user
+		Get the content of a nextcloud-internal file of the current user.
+		For PDF and office documents (docx, doc, odt, rtf) it returns the text in them.
 		:param file_path: the path of the file
-		:return:
+		:return: the content of the file
 		"""
 
 		_validate_path(file_path)
@@ -128,6 +131,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 		})
 
 		response.raise_for_status()
+		if is_parseable(response.headers.get('Content-Type', '')):
+			try:
+				return await parse_file_text(nc, file_path=file_path)
+			except RuntimeError as e:
+				return f'Failed to read the file: {e}'
 		return response.text
 
 	@tool
@@ -139,7 +147,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		This is NOT for fetching arbitrary web URLs, use web_fetch for those.
 		Use this tool only when the URL points to a file in Nextcloud, for example https://cloud.example.com/index.php/f/12345 or https://cloud.example.com/f/12345.
 		:param file_url: an internal Nextcloud file URL. The URL must agree with the pattern https://<host>/f/<fileId> or the pattern https://<host>/index.php/f/<fileId>.
-		:return: text content of the file
+		:return: text content of the file; for PDF and office documents (docx, doc, odt, rtf) the text in them
 		"""
 		# This tool does not check that the URL belongs to this instance. The check stays
 		# permissive, because the set of known hosts can omit some URLs from
@@ -351,7 +359,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def convert_file(source_path: str, target_mime_type: str, destination_path: str | None = None):
 		"""
 		Convert a file from one MIME type to another (e.g., docx to pdf, jpg to png).
-		Uses the Nextcloud files conversion API.
+		Uses the Nextcloud files conversion API. It creates a new file, so do not use it to read a file:
+		get_file_content returns the text of PDF and office documents.
 		:param source_path: the path of the file to convert (e.g., "/Documents/file.docx")
 		:param target_mime_type: the target MIME type (e.g., "application/pdf")
 		:param destination_path: optional destination path for the converted file
