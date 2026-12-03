@@ -8,7 +8,7 @@ from typing import Optional
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
-from nc_py_api.talk import ConversationType
+from nc_py_api.talk import ConversationType, TalkMessage
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
@@ -20,7 +20,8 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.tz import user_timezone_async
+from ex_app.lib.all_tools.lib.session import nc_request
+from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
 TYPE_NAMES = {
 	ConversationType.ONE_TO_ONE: 'one-to-one',
@@ -39,6 +40,10 @@ GROUP_MENTION_PREFIXES = ('mention-group', 'mention-team')
 # thread titles) are named in the text already.
 OBJECT_TYPES = ('file', 'talk-poll', 'deck-card', 'geo-location')
 PLACEHOLDER = re.compile(r'\{([^{}]+)\}')
+# Talk returns at most 200 messages per history request
+TALK_PAGE_SIZE = 200
+# Talk can't seek to a date, so a before far back means paging through everything newer
+MAX_HISTORY_PAGES = 25
 
 
 def type_name(conversation_type: ConversationType) -> str:
@@ -94,6 +99,53 @@ def shared_objects(message_parameters) -> list:
 
 def is_user(actor_type, actor_id, user_id: str) -> bool:
 	return actor_type == 'users' and actor_id == user_id
+
+
+async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, int | None]:
+	"""
+	Up to a page of messages older than last_known (the newest without it), newest first,
+	and the id to continue from, or None at the start of the conversation.
+	"""
+	# noStatusUpdate: reading as the agent must not set the user's status to online
+	params = {'lookIntoFuture': 0, 'limit': TALK_PAGE_SIZE, 'noStatusUpdate': 1}
+	if last_known is not None:
+		params['lastKnownMessageId'] = last_known
+	response = await nc_request(
+		nc, 'GET', f"{nc.app_cfg.endpoint}/ocs/v2.php/apps/spreed/api/v1/chat/{token}",
+		params=params, headers={'OCS-APIRequest': 'true', 'Accept': 'application/json'},
+	)
+	if response.status_code == 304:
+		return [], None
+	if response.status_code >= 400:
+		raise ValueError(f"Talk could not list the messages (HTTP {response.status_code})")
+	# The oldest message Talk looked at, also when it hid all of them (expired, invisible to the user)
+	last_given = response.headers.get('X-Chat-Last-Given')
+	return response.json()['ocs']['data'], int(last_given) if last_given else None
+
+
+async def _messages_between(
+	nc, token: str, since: int | None, before: int | None, before_id: int | None, n_messages: int,
+) -> tuple[list, int | None]:
+	"""
+	At most n_messages of the messages with since < timestamp < before and an id below before_id,
+	newest first, and the before_id to continue from if more may match, else None.
+	"""
+	messages = []
+	last_known = before_id
+	for _ in range(MAX_HISTORY_PAGES):
+		page, last_known = await _history_page(nc, token, last_known)
+		reached_since = False
+		for message in page:
+			if since is not None and message['timestamp'] <= since:
+				# Talk orders by id, not by time, so the rest of the page is still checked
+				reached_since = True
+			elif before is None or message['timestamp'] < before:
+				if len(messages) == n_messages:
+					return messages, messages[-1]['id']
+				messages.append(message)
+		if reached_since or last_known is None:
+			return messages, None
+	return messages, last_known
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -180,15 +232,26 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_messages_in_conversation(conversation_name: str, n_messages: int = 30):
+	async def list_messages_in_conversation(
+		conversation_name: str,
+		n_messages: int = 30,
+		since: Optional[str] = None,
+		before: Optional[str] = None,
+		before_id: Optional[int] = None,
+	):
 		"""
-		List messages of a conversation in the Nextcloud Talk app.
+		List messages of a conversation in the Nextcloud Talk app, newest first.
 		In a group or public conversation, "you" in a message means the user only when mentions_you or reply_to_you is true.
 		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
-		:param n_messages: The number of messages to receive
+		:param n_messages: The number of messages to receive (at most 200)
+		:param since: Optional ISO datetime; only list messages sent after it.
+			Without a UTC offset it is read in the user's timezone.
+		:param before: Optional ISO datetime; only list messages sent before it.
+		:param before_id: Optional message id; only list messages older than it.
+			Pass next_before_id of a truncated result, with the same since and before, to get the next, older messages.
 		:return: the conversation name, its type, the user's id (you_are), and messages, each with:
 			id (needed for reactions and replies);
-			timestamp;
+			timestamp, and sent_at: the same time in the user's timezone;
 			actor and actor_id of the author;
 			by_you: true if the user wrote it;
 			message: text with mentions shown as @name;
@@ -196,18 +259,32 @@ async def get_tools(nc: AsyncNextcloudApp):
 			reply_to: display name of the author of the message this one replies to, or null;
 			reply_to_you: true if it replies to a message of the user;
 			objects: shared files, polls (type talk-poll), deck cards and locations with their ids, if any;
-			is_replyable and reactions
+			is_replyable and reactions.
+			With since, before or before_id, also truncated: true if more messages may match than were returned,
+			and next_before_id: if truncated, the before_id to pass for the older ones.
 		"""
 		conversations = await nc.talk.get_user_conversations()
 		conversation = {conv.display_name: conv for conv in conversations}[conversation_name]
-		messages = await nc.talk.receive_messages(conversation, False, n_messages)
 		user_id = await nc.user
+		tz_name = await user_timezone_async(nc)
+		tz = profile_timezone(tz_name) or pytz.utc
+		paged = bool(since or before or before_id is not None)
+		next_before_id = None
+		if paged:
+			start = since_timestamp('since', since, tz_name) if since else None
+			end = since_timestamp('before', before, tz_name) if before else None
+			n_messages = min(max(n_messages, 1), TALK_PAGE_SIZE)
+			raw, next_before_id = await _messages_between(nc, conversation.token, start, end, before_id, n_messages)
+			messages = [TalkMessage(m) for m in raw]
+		else:
+			messages = await nc.talk.receive_messages(conversation, False, n_messages)
 
 		def to_dict(m):
 			parent = m.parent if isinstance(m.parent, dict) else {}
 			entry = {
 				'id': m.message_id,
 				'timestamp': m.timestamp,
+				'sent_at': datetime.fromtimestamp(m.timestamp, tz).isoformat(),
 				'actor': m.actor_display_name,
 				'actor_id': m.actor_id,
 				'by_you': is_user(m.actor_type, m.actor_id, user_id),
@@ -223,12 +300,17 @@ async def get_tools(nc: AsyncNextcloudApp):
 				entry['objects'] = objects
 			return entry
 
-		return json.dumps({
+		result = {
 			'conversation': conversation.display_name,
 			'type': type_name(conversation.conversation_type),
 			'you_are': user_id,
 			'messages': [to_dict(m) for m in messages],
-		})
+		}
+		if paged:
+			result['truncated'] = next_before_id is not None
+			if next_before_id is not None:
+				result['next_before_id'] = next_before_id
+		return json.dumps(result)
 
 	# --- Reactions ---
 
