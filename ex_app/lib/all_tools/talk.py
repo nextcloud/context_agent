@@ -248,7 +248,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			Without a UTC offset it is read in the user's timezone.
 		:param before: Optional ISO datetime; only list messages sent before it.
 		:param before_id: Optional message id; only list messages older than it.
-			Pass next_before_id of a truncated result to get the next, older messages.
+			Pass next_before_id of a truncated result, with the same since and before, to get the next, older messages.
 		:return: the conversation name, its type, the user's id (you_are), and messages, each with:
 			id (needed for reactions and replies);
 			timestamp, and sent_at: the same time in the user's timezone;
