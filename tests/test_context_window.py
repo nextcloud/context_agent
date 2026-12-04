@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 os.environ.setdefault("APP_ID", "context_agent")
@@ -27,6 +28,7 @@ from ex_app.lib.context_window import (  # noqa: E402
     CHARS_PER_TOKEN,
     MIN_CONTEXT_BUDGET,
     OLD_TOOL_OUTPUT_MAX_LENGTH,
+    _measure,
     message_size,
     render_transcript,
     render_transcripts,
@@ -72,6 +74,130 @@ def test_truncate_json_list_stays_valid():
     assert parsed[-1] == data[-1]
     marker = next(item for item in parsed if isinstance(item, str))
     assert "items omitted" in marker
+
+
+def test_truncate_json_object_shortens_its_longest_list():
+    data = {
+        "count": 300,
+        "tickets": [{"id": i, "title": f"ticket {i}"} for i in range(300)],
+        "tags": ["a", "b"],
+        "warning": "w" * 50,
+    }
+    truncated = truncate_text(json.dumps(data), 2000, "list_tickets")
+    assert len(truncated) <= 2000
+    parsed = json.loads(truncated)
+    # the other fields are kept as they are
+    assert (parsed["count"], parsed["tags"], parsed["warning"]) == (300, ["a", "b"], "w" * 50)
+    assert parsed["tickets"][0] == data["tickets"][0]
+    assert parsed["tickets"][-1] == data["tickets"][-1]
+    marker = next(item for item in parsed["tickets"] if isinstance(item, str))
+    assert "items omitted" in marker and "list_tickets" in marker
+
+
+def test_truncate_json_finds_lists_in_nested_objects():
+    data = {"data": {"page": 1, "tickets": [{"id": i, "title": f"ticket {i}"} for i in range(300)]}}
+    truncated = truncate_text(json.dumps(data), 2000, "list_tickets")
+    assert len(truncated) <= 2000
+    parsed = json.loads(truncated)
+    tickets = parsed["data"]["tickets"]
+    assert parsed["data"]["page"] == 1
+    assert (tickets[0], tickets[-1]) == (data["data"]["tickets"][0], data["data"]["tickets"][-1])
+    assert any(isinstance(item, str) and "items omitted" in item for item in tickets)
+
+
+def test_truncate_json_shortens_more_than_one_list():
+    data = {"open": [f"open {i}" for i in range(200)], "closed": [f"closed {i}" for i in range(200)]}
+    truncated = truncate_text(json.dumps(data), 1500)
+    assert len(truncated) <= 1500
+    parsed = json.loads(truncated)
+    for key in ("open", "closed"):
+        assert any("items omitted" in item for item in parsed[key])
+        # every list keeps at least one of its items, not only the marker
+        assert any("items omitted" not in item for item in parsed[key])
+
+
+def test_truncate_json_keeps_one_item_of_a_list_that_does_not_fit():
+    # Leaving out whole projects is enough here: one stays whole, the other is left out
+    data = [
+        {"project": f"project {k}", "open_tickets": 300,
+         "tickets": [{"id": i, "title": f"ticket {i} of project {k}"} for i in range(300)]}
+        for k in range(2)
+    ]
+    truncated = truncate_text(json.dumps(data), 20000, "list_projects", can_refetch=False)
+    assert len(truncated) <= 20000
+    parsed = json.loads(truncated)
+    projects = [item for item in parsed if isinstance(item, dict)]
+    assert len(projects) == 1 and projects[0] in data
+    assert any(isinstance(item, str) and "1 of 2 items omitted" in item for item in parsed)
+
+
+def test_truncate_json_shortens_inner_lists_of_a_single_kept_item():
+    data = [{"id": i, "tags": [f"tag {k}" for k in range(500)]} for i in range(2)]
+    truncated = truncate_text(json.dumps(data), 3000)
+    assert len(truncated) <= 3000
+    parsed = json.loads(truncated)
+    kept = [item for item in parsed if isinstance(item, dict)]
+    assert len(kept) == 1
+    assert kept[0]["tags"][0] == "tag 0"
+    assert any("items omitted" in tag for tag in kept[0]["tags"])
+
+
+def test_truncate_json_falls_back_to_cutting_characters_if_one_item_per_list_is_too_much():
+    data = [{"id": i, "text": "x" * 500} for i in range(10)]
+    truncated = truncate_text(json.dumps(data), 300)
+    assert len(truncated) <= 300
+    assert truncated.startswith('[{"id": 0, "text": "xxx')
+
+
+def test_truncate_text_cuts_deeply_nested_json_by_characters():
+    # json.loads (in C) accepts deeper nesting than Python's recursion limit
+    text = "[" * 3000 + "1" + "]" * 3000
+    truncated = truncate_text(text, 100)
+    assert len(truncated) <= 100
+
+
+def test_truncate_json_keeps_text_that_looks_like_a_list():
+    # The shortened list goes back where it was, whatever the other fields contain
+    data = {"note": "[1, 2, 3]", "items": [{"id": i, "text": "[1, 2, 3]"} for i in range(200)]}
+    parsed = json.loads(truncate_text(json.dumps(data), 1500))
+    assert parsed["note"] == "[1, 2, 3]"
+    assert parsed["items"][0] == data["items"][0]
+
+
+def test_truncate_json_leaves_out_outer_items_before_shortening_their_lists():
+    data = [{"id": i, "tags": [f"tag{k}" for k in range(10)]} for i in range(100)]
+    text = json.dumps(data)
+    parsed = json.loads(truncate_text(text, len(text) // 2))
+    kept = [item for item in parsed if isinstance(item, dict)]
+    assert 0 < len(kept) < 100
+    assert all(item in data for item in kept)
+
+
+def test_truncate_json_shortens_only_the_list_that_makes_it_too_large():
+    data = {"tickets": [{"id": i, "body": "x" * 200} for i in range(300)], "assignees": [f"person {i}" for i in range(15)]}
+    parsed = json.loads(truncate_text(json.dumps(data), 4000))
+    assert parsed["assignees"] == data["assignees"]
+    assert any(isinstance(item, str) and "items omitted" in item for item in parsed["tickets"])
+
+
+def test_truncate_json_compacts_before_leaving_out_items():
+    data = [{"id": i, "name": f"n{i}"} for i in range(60)]
+    compact = json.dumps(data)
+    truncated = truncate_text(json.dumps(data, indent=4), len(compact) + 10)
+    assert truncated == compact
+
+
+def test_measured_size_matches_serialized_size():
+    data = {"a": [1, 2.5, None, True, 'ü "q"'], "b": {"c": [], "d": [{"e": "x"}, {}]}, "f": "…"}
+    lists: list = []
+    assert _measure(data, (), lists) == len(json.dumps(data, ensure_ascii=False))
+    assert len(lists) == 2
+
+
+def test_truncate_json_object_without_list_is_cut_as_text():
+    data = {"text": "x" * 5000}
+    truncated = truncate_text(json.dumps(data), 2000)
+    assert "characters omitted" in truncated
 
 
 def test_split_turns():
@@ -619,3 +745,16 @@ def test_react_counts_instructions_and_tools_towards_the_budget():
     big_tool.description = "d" * (3 * MIN_CONTEXT_BUDGET * CHARS_PER_TOKEN)
     run([big_tool])
     assert any("context budget" in line for line in logged)
+
+
+def test_shortening_a_large_json_result_is_fast():
+    # a tool result of about 5 MB: a list of 20,000 tickets with nested fields
+    items = [{"id": i, "title": f"Ticket {i}", "tags": ["sync", "client"], "text": "word " * 40} for i in range(20000)]
+    text = json.dumps({"tickets": items, "count": len(items)})
+    assert len(text) > 5_000_000
+    start = time.perf_counter()
+    result = truncate_text(text, 20000, "list_tickets")
+    # about 0.1 s on a laptop; the generous limit only catches quadratic work, not a slow runner
+    assert time.perf_counter() - start < 5
+    assert len(result) <= 20000
+    json.loads(result)
