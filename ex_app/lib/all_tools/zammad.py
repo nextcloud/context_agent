@@ -324,6 +324,10 @@ def get_category_name():
 
 
 async def is_available(nc: AsyncNextcloudApp):
-	# Whether the user is connected to Zammad cannot be seen from here without a request per run, so the tools
-	# are offered to every user and answer not_connected, with how to connect, to those who are not
-	return 'integration_zammad' in await nc.capabilities
+	# The capabilities are fetched as the task's user, so users who are not connected to Zammad do not get the
+	# tools and their descriptions. Versions without the connected field offer them to everyone; the tools then
+	# answer not_connected, with how to connect, as they still do when a token stops working.
+	capability = (await nc.capabilities).get('integration_zammad')
+	if capability is None:
+		return False
+	return capability.get('connected', True) is not False

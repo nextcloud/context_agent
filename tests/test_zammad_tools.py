@@ -278,6 +278,15 @@ def test_availability():
 	assert not asyncio.run(zammad.is_available(_FakeNextcloudApp(capabilities={})))
 
 
+def test_availability_follows_the_users_connection():
+	def available(capability):
+		return asyncio.run(zammad.is_available(_FakeNextcloudApp(capabilities={'integration_zammad': capability})))
+	assert available({'ticket_api': 2, 'connected': True})
+	assert not available({'ticket_api': 2, 'connected': False})
+	# integration_zammad without the field: offered as before
+	assert available({'ticket_api': 2})
+
+
 if __name__ == '__main__':
 	for name, function in list(globals().items()):
 		if name.startswith('test_') and callable(function):
