@@ -12,7 +12,8 @@ from fastmcp.server.dependencies import get_http_headers
 from fastmcp.tools import FunctionTool, Tool
 from mcp import types as mt
 from ex_app.lib.all_tools.lib.impulse import StaticClassification, static_classification
-from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_tools
+from ex_app.lib.all_tools.lib.session import close_nc_sessions
+from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, build_tools, build_tools_for_module, get_mcp_tools
 import requests
 
 def get_user(authorization_header: str, nc: AsyncNextcloudApp) -> str:
@@ -36,10 +37,13 @@ class UserAuthMiddleware(Middleware):
 		if authorization_header is None:
 			raise Exception("Authorization header is missing/invalid")
 		nc = AsyncNextcloudApp()
-		user = get_user(authorization_header, nc)
-		await nc.set_user(user)
-		context.fastmcp_context.set_state("nextcloud", nc)
-		return await call_next(context)
+		try:
+			user = get_user(authorization_header, nc)
+			await nc.set_user(user)
+			context.fastmcp_context.set_state("nextcloud", nc)
+			return await call_next(context)
+		finally:
+			await close_nc_sessions(nc)
 
 
 LAST_MCP_TOOL_UPDATE = 0
@@ -55,7 +59,7 @@ def is_exposed(tool) -> bool:
 
 
 async def get_exposed_tools(nc):
-	return [tool for tool in await get_tools(nc) if is_exposed(tool)]
+	return [tool for tool in await get_mcp_tools(nc) if is_exposed(tool)]
 
 
 class ToolListMiddleware(Middleware):
@@ -96,10 +100,11 @@ def register_tool(mcp, tool):
 	if tool_action is None:
 		return
 	tool_name = getattr(tool, "name", None)
+	tool_module = (getattr(tool, "metadata", None) or {}).get(TOOL_MODULE_METADATA_KEY)
 	classification = static_classification(tool)
 	annotations = tool_annotations(classification)
 	meta = {IMPULSE_META_KEY: impulse_meta(classification)}
-	wrapped = mcp_tool(tool_action, tool_name=tool_name or None)
+	wrapped = mcp_tool(tool_action, tool_name=tool_name or None, tool_module=tool_module)
 	parameters = _explicit_parameters(tool)
 	if parameters is not None and any(
 			parameter.kind is inspect.Parameter.VAR_KEYWORD
@@ -161,12 +166,18 @@ def impulse_meta(classification: StaticClassification) -> dict:
 
 
 # Regenerates the tools with the correct nc object
-def mcp_tool(tool, tool_name: str | None = None):
+def mcp_tool(tool, tool_name: str | None = None, tool_module: str | None = None):
 	@wraps(tool)
 	async def wrapper(*args, **kwargs):
 		ctx = get_context()
 		nc = ctx.get_state('nextcloud')
-		tools = await get_exposed_tools(nc)
+		# Rebuild only the owning module so the executable closure uses this
+		# request's client. The separately cached MCP tools are schemas only.
+		tools = (
+			await build_tools_for_module(nc, tool_module)
+			if tool_module is not None
+			else await build_tools(nc)
+		)
 		invoked_name = tool_name or tool.__name__
 		for t in tools:
 			action = getattr(t, "coroutine", None) or getattr(t, "func", None)
