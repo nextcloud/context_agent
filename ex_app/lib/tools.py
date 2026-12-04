@@ -94,44 +94,62 @@ TOOL_MODULE_METADATA_KEY = "tool_module"
 
 @timed_memoize(1*60)
 async def get_tools(nc: AsyncNextcloudApp):
+	return await build_tools(nc)
+
+
+@timed_memoize(1*60)
+async def get_mcp_tools(nc: AsyncNextcloudApp):
+	"""Cache MCP schemas separately from Assistant's executable tool closures."""
+	return await build_tools(nc)
+
+
+async def build_tools(nc: AsyncNextcloudApp):
+	"""Build tools bound to the supplied Nextcloud client without caching them."""
 	directory = dirname(__file__) + '/all_tools'
-	function_name = "get_tools"
-
-	tools = []
-
 	py_files = [f for f in os.listdir(directory) if f.endswith(".py") and f != "__init__.py"]
 	is_activated = json.loads(await nc.appconfig_ex.get_value('tool_status'))
+	tools = []
 
 	for file in py_files:
-		# Load module dynamically
-		module_name, spec, module = get_tool_module(file, directory)
-
-		# Call function if it exists
-		if hasattr(module, function_name):
-			get_tools_from_import = getattr(module, function_name)
-			available_from_import = getattr(module, "is_available")
-			if not is_activated.get(module_name, False):
-				print(f"{module_name} tools deactivated")
-				continue
-			if not await available_from_import(nc):
-				print(f"{module_name} not available")
-				continue
-			if callable(get_tools_from_import):
-				print(f"Invoking {function_name} from {module_name}")
-				imported_tools = await get_tools_from_import(nc)
-				# Tools carry their impulse hooks on the wrapped function; tools without
-				# them (MCP tools cannot be decorated) fall back to the worst case at
-				# classification time, so they always need confirmation.
-				for tool in imported_tools:
-					# Remember where each tool came from, so consumers can filter by it
-					tool.metadata = {**(tool.metadata or {}), TOOL_MODULE_METADATA_KEY: module_name}
-				tools.extend(imported_tools)
-			else:
-				print(f"{function_name} in {module_name} is not callable.")
-		else:
-			print(f"{function_name} not found in {module_name}.")
+		module_name = pathlib.Path(file).stem
+		tools.extend(await build_tools_for_module(nc, module_name, is_activated))
 
 	return tools
+
+
+async def build_tools_for_module(nc: AsyncNextcloudApp, module_name: str, is_activated=None):
+	"""Build one module's tools against the supplied request-scoped client."""
+	directory = dirname(__file__) + '/all_tools'
+	function_name = "get_tools"
+	if is_activated is None:
+		is_activated = json.loads(await nc.appconfig_ex.get_value('tool_status'))
+	if not is_activated.get(module_name, False):
+		print(f"{module_name} tools deactivated")
+		return []
+
+	_, _, module = get_tool_module(f"{module_name}.py", directory)
+	if not hasattr(module, function_name):
+		print(f"{function_name} not found in {module_name}.")
+		return []
+
+	get_tools_from_import = getattr(module, function_name)
+	available_from_import = getattr(module, "is_available")
+	if not await available_from_import(nc):
+		print(f"{module_name} not available")
+		return []
+	if not callable(get_tools_from_import):
+		print(f"{function_name} in {module_name} is not callable.")
+		return []
+
+	print(f"Invoking {function_name} from {module_name}")
+	imported_tools = await get_tools_from_import(nc)
+	# Tools carry their impulse hooks on the wrapped function; tools without
+	# them (MCP tools cannot be decorated) fall back to the worst case at
+	# classification time, so they always need confirmation.
+	for tool in imported_tools:
+		# Remember where each tool came from, so consumers can filter by it
+		tool.metadata = {**(tool.metadata or {}), TOOL_MODULE_METADATA_KEY: module_name}
+	return imported_tools
 
 def get_categories():
 	directory = dirname(__file__) + '/all_tools'
