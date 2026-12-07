@@ -13,7 +13,7 @@ from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, destructive_if, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.session import nc_request
-from ex_app.lib.all_tools.lib.tz import user_timezone_async
+from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
 # Resolving a card to its board costs one request per board the user can see, so
 # the map is kept per user and out here, rather than in the get_tools closure that
@@ -52,30 +52,39 @@ def _forget_stale_card_radii(now: float) -> None:
 		del _card_radii[user_id]
 
 
-def _profile_timezone(tz_name: Optional[str]):
-	"""The pytz timezone of the user's profile, or None when it is unset or unknown."""
-	try:
-		return pytz.timezone(tz_name) if tz_name else None
-	except pytz.UnknownTimeZoneError:
-		return None
+# Deck returns at most 200 comments per request, newest first
+COMMENTS_PAGE_SIZE = 200
+MAX_COMMENT_PAGES = 25
 
 
-def _parse_modified_since(value: str, profile_tz) -> int:
-	"""Turn an ISO datetime into a Unix timestamp, reading it in profile_tz when it has no UTC offset."""
-	try:
-		parsed = datetime.fromisoformat(value.strip())
-	except ValueError:
-		raise ValueError(
-			f"modified_since {value!r} is not an ISO datetime; use e.g. '2024-12-01T14:00:00+01:00'"
-		) from None
-	if parsed.tzinfo is None:
-		if profile_tz is None:
-			raise ValueError(
-				f"modified_since {value!r} has no UTC offset and the user's profile has no timezone; "
-				"add the offset, e.g. '2024-12-01T14:00:00+01:00'"
-			)
-		parsed = profile_tz.localize(parsed)
-	return int(parsed.timestamp())
+def _created(comment) -> float:
+	# Compared as timestamps: the offset of the server's timezone changes with daylight saving time
+	return datetime.fromisoformat(comment['creationDateTime']).timestamp()
+
+
+def _with_created_at(comments: list, tz) -> list:
+	"""Add when each comment was created in tz, next to Deck's creationDateTime in the server's timezone."""
+	for comment in comments:
+		if comment.get('creationDateTime'):
+			comment['created_at'] = datetime.fromisoformat(comment['creationDateTime']).astimezone(tz).isoformat()
+	return comments
+
+
+async def _comments_since(nc, path: str, since: int) -> list:
+	"""All comments of a card created after since, newest first, comments of one second by id."""
+	comments = {}
+	offset = 0
+	for _ in range(MAX_COMMENT_PAGES):
+		page = await nc.ocs('GET', path, params={'limit': COMMENTS_PAGE_SIZE, 'offset': offset})
+		newer = [c for c in page if _created(c) > since]
+		comments.update((c['id'], c) for c in newer)
+		if len(newer) < len(page) or len(page) < COMMENTS_PAGE_SIZE:
+			return sorted(comments.values(), key=lambda c: (_created(c), c['id']), reverse=True)
+		# Deck sorts only by creation time, so the comments of the page's last second can come in another
+		# order on the next request: start it at that second again, unless the whole page is that second
+		last_second = _created(page[-1])
+		offset += sum(1 for c in page if _created(c) > last_second) or COMMENTS_PAGE_SIZE
+	raise ValueError("This card has too many comments newer than since to list them; use a later since")
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -339,11 +348,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, due_date,
 			archived, done, comments_count, last_modified
 		"""
-		profile_tz = _profile_timezone(await user_timezone_async(nc))
+		tz_name = await user_timezone_async(nc)
+		profile_tz = profile_timezone(tz_name)
 		since = None
 		headers = None
 		if modified_since:
-			since = _parse_modified_since(modified_since, profile_tz)
+			since = since_timestamp('modified_since', modified_since, tz_name)
 			# Deck only honours this header for the active cards; the filter below covers the archived ones.
 			headers = {'If-Modified-Since': formatdate(since, usegmt=True)}
 
@@ -694,18 +704,33 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0):
+	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0, since: Optional[str] = None):
 		"""
-		List all comments on a Deck card
+		List all comments on a Deck card, newest first
 		:param card_id: the id of the card (obtainable with list_board_cards)
-		:param limit: maximum number of comments to return (default 20)
+		:param limit: maximum number of comments to return (default 20, at most 200)
 		:param offset: pagination offset (default 0)
-		:return: list of comments with id, message, author, and creation date
+		:param since: optional - ISO datetime; only list comments created after it.
+			Without a UTC offset it is read in the user's timezone.
+		:return: list of comments with id, message, author, creation date, and created_at: the creation date
+			in the user's timezone. With since: {comments: that list, truncated: true if more comments match,
+			raise offset for them}
 		"""
-		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments', params={
-			'limit': limit,
-			'offset': offset,
-		}))
+		path = f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments'
+		tz_name = await user_timezone_async(nc)
+		tz = profile_timezone(tz_name) or pytz.utc
+		if not since:
+			comments = await nc.ocs('GET', path, params={'limit': limit, 'offset': offset})
+			return json.dumps(_with_created_at(comments, tz))
+
+		limit = min(max(limit, 1), COMMENTS_PAGE_SIZE)
+		offset = max(offset, 0)
+		# all of them, so that offset works on one stable order across calls
+		matching = await _comments_since(nc, path, since_timestamp('since', since, tz_name))
+		return json.dumps({
+			'comments': _with_created_at(matching[offset:offset + limit], tz),
+			'truncated': len(matching) > offset + limit,
+		})
 
 	@tool
 	@impulse(card_radius)
