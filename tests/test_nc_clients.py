@@ -97,6 +97,7 @@ def _with_fakes(test):
 	def run():
 		originals = nc_clients.AsyncNextcloudApp, nc_clients.NextcloudApp
 		nc_clients._entries.clear()
+		nc_clients._retired.clear()
 		nc_clients._creating.clear()
 		_AsyncNc.created.clear()
 		_AsyncNc.fail_for.clear()
@@ -107,6 +108,7 @@ def _with_fakes(test):
 		finally:
 			nc_clients.AsyncNextcloudApp, nc_clients.NextcloudApp = originals
 			nc_clients._entries.clear()
+			nc_clients._retired.clear()
 			nc_clients._creating.clear()
 	return run
 
@@ -229,6 +231,99 @@ def test_the_sync_twin_is_shared_and_closed_with_its_client():
 	assert len(_SyncNc.created) == 1
 	assert first._session._user == "alice"
 	assert nc.closed and first.closed
+
+
+def _age(user, seconds):
+	nc_clients._entries[user].created -= seconds
+
+
+@_with_fakes
+def test_a_client_past_its_max_age_is_replaced():
+
+	async def run():
+		async with nc_clients.user_client("alice") as old:
+			pass
+		_age("alice", nc_clients.MAX_AGE)
+		async with nc_clients.user_client("alice") as new:
+			assert new is not old
+			assert not new.closed
+		# closed by the first request to finish after the replacement
+		assert old.closed
+		async with nc_clients.user_client("alice") as again:
+			assert again is new
+		return new
+
+	new = asyncio.run(run())
+	assert not new.closed
+	assert not nc_clients._retired
+
+
+@_with_fakes
+def test_a_replaced_client_stays_open_for_the_requests_that_hold_it():
+
+	async def run():
+		async with nc_clients.user_client("alice") as old:
+			twin = await nc_clients.sync_client(old)
+			_age("alice", nc_clients.MAX_AGE)
+			async with nc_clients.user_client("alice") as new:
+				assert new is not old
+			# the request of the new client is done, the one of the old client is not
+			assert not old.closed and not twin.closed
+			# and it still gets its own twin, not a new one that nobody closes
+			assert await nc_clients.sync_client(old) is twin
+			assert await nc_clients.sync_client(new) is not twin
+		assert old.closed and twin.closed
+		assert not new.closed
+		assert nc_clients._entries["alice"].nc is new
+
+	asyncio.run(run())
+	assert not nc_clients._retired
+	assert len(_SyncNc.created) == 2
+
+
+@_with_fakes
+def test_an_unused_client_past_its_max_age_is_closed():
+
+	async def run():
+		async with nc_clients.user_client("alice") as alice:
+			pass
+		async with nc_clients.user_client("bob") as bob:
+			_age("alice", nc_clients.MAX_AGE)
+			_age("bob", nc_clients.MAX_AGE)
+		return alice, bob
+
+	alice, bob = asyncio.run(run())
+	assert alice.closed and bob.closed
+	assert not nc_clients._entries
+
+
+@_with_fakes
+def test_cached_tools_are_only_served_to_the_client_they_were_built_with():
+	built_with = []
+
+	async def fake_get_tools(nc):
+		built_with.append(nc)
+		return [nc]
+
+	cached = tools_module.timed_memoize(60)(fake_get_tools)
+	tools_module.get_tools = cached
+	try:
+		async def run():
+			async with nc_clients.user_client("alice") as old:
+				_age("alice", nc_clients.MAX_AGE)
+				async with nc_clients.user_client("alice") as new:
+					# the request still holding the old client caches its tools last
+					assert await cached(new) == [new]
+					assert await cached(old) == [old]
+					assert await cached(new) == [new]
+					assert await cached(new) == [new]
+			return old, new
+
+		old, new = asyncio.run(run())
+	finally:
+		tools_module.get_tools = get_tools
+	assert built_with == [new, old, new]
+	assert old.closed and not new.closed
 
 
 if __name__ == "__main__":

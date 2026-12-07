@@ -12,6 +12,11 @@ with. So a client lives as long as its user is active instead. Everybody who nee
 one for a user gets the same one, so the cached tools always hold a client that is
 still open, and it is closed once nobody has used it for IDLE_TIMEOUT -- together
 with the tools cached for it.
+
+A client fetches the capabilities of its user once, when it is created. So that they
+do not go stale for a user who never pauses for IDLE_TIMEOUT, a client is replaced
+once it is older than MAX_AGE: new requests get a new one, and the old one is closed
+as soon as the requests that still hold it are done.
 """
 import asyncio
 import time
@@ -26,6 +31,10 @@ from ex_app.lib.logger import logger
 # hold connections.
 IDLE_TIMEOUT = 10 * 60
 
+# How long a client may live, however busy it is. This is how old the capabilities
+# a request sees can get.
+MAX_AGE = 60 * 60
+
 # The key of the client that acts as no user, only as the app itself
 APP_KEY = ""
 
@@ -36,11 +45,14 @@ class _Entry:
 		# A synchronous twin, for libraries that cannot work with the async client
 		self.nc_sync: NextcloudApp | None = None
 		self.in_use = 0
-		self.last_used = time.monotonic()
+		self.created = time.monotonic()
+		self.last_used = self.created
 		self.lock = asyncio.Lock()
 
 
 _entries: dict[str, _Entry] = {}
+# Replaced for being older than MAX_AGE, but still held by a request or not closed yet
+_retired: list[_Entry] = []
 _creating: dict[str, asyncio.Lock] = {}
 
 
@@ -68,6 +80,12 @@ async def user_client(user_id: str | None):
 
 async def _acquire(key: str) -> _Entry:
 	entry = _entries.get(key)
+	if entry is not None and time.monotonic() - entry.created >= MAX_AGE:
+		# Nothing here awaits, so nobody can pick up the old client in between. It is
+		# closed by close_idle_clients once the requests that hold it are done.
+		_retired.append(_entries.pop(key))
+		_forget_tools(key)
+		entry = None
 	if entry is None:
 		async with _creating.setdefault(key, asyncio.Lock()):
 			entry = _entries.get(key)
@@ -98,6 +116,9 @@ async def sync_client(nc: AsyncNextcloudApp) -> NextcloudApp:
 	user_id = await nc.user
 	entry = _entries.get(user_id or APP_KEY)
 	if entry is None or entry.nc is not nc:
+		# A request that started before its client was replaced still holds the old one
+		entry = next((retired for retired in _retired if retired.nc is nc), None)
+	if entry is None:
 		# Not one of ours, so nobody would close a shared twin: the caller gets its own.
 		logger.warning("sync_client called with a client that does not come from user_client")
 		return await asyncio.to_thread(_new_sync_client, user_id)
@@ -115,23 +136,32 @@ def _new_sync_client(user_id: str) -> NextcloudApp:
 	return nc
 
 
-async def close_idle_clients(idle_timeout: float = IDLE_TIMEOUT):
-	"""Close the clients that nobody is using and nobody has used for idle_timeout."""
+def _forget_tools(key: str):
 	# Imported here, as the tools import this module
 	from ex_app.lib.tools import get_tools
 
+	get_tools.forget(key)
+
+
+async def close_idle_clients(idle_timeout: float = IDLE_TIMEOUT, max_age: float = MAX_AGE):
+	"""Close the clients that nobody is using and that are due.
+
+	Those are the ones nobody has used for idle_timeout, the ones older than max_age,
+	and the ones that were already replaced for their age.
+	"""
 	now = time.monotonic()
 	idle = [
 		key for key, entry in _entries.items()
-		if entry.in_use == 0 and now - entry.last_used >= idle_timeout
+		if entry.in_use == 0 and (now - entry.last_used >= idle_timeout or now - entry.created >= max_age)
 	]
-	closing = []
+	closing = [entry for entry in _retired if entry.in_use == 0]
+	_retired[:] = [entry for entry in _retired if entry.in_use > 0]
 	# Nothing in this loop awaits, so nobody can pick up a client or cache tools for
 	# it between taking it out and dropping the tools that hold it.
 	for key in idle:
 		closing.append(_entries.pop(key))
 		_creating.pop(key, None)
-		get_tools.forget(key)
+		_forget_tools(key)
 	for entry in closing:
 		await _close_entry(entry)
 
