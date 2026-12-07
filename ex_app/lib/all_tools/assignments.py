@@ -100,7 +100,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Update a assistant Scheduled Task
 		:param id: The ID of the Scheduled Task to update, you can obtain this from the list_scheduled_tasks tool
-		:param title: A new title for the Scheduled Task, e.g. "Transcribe audio files". Pass `None` to leave this unchanged.
+		:param title: A new title for the Scheduled Task, e.g. "Transcribe audio files". Pass `None` to leave this unchanged. A Scheduled Task always has a title, it cannot be removed or set to an empty string.
 		:param prompt: The instructions for the AI carrying out the Scheduled Task. Pass `None` to leave this unchanged. (Do not tell the other AI to create a scheduled task here, as this is the instruction that runs as the scheduled task already. So instead of "Create a scheduled task to do X", just pass "Do X" here)
 		:param recurrence_rule: An RRule compliant with RFC 5545 that defines the recurrence rule for the Scheduled Task. For example "FREQ=DAILY;INTERVAL=1" to run the Scheduled Task every day. An empty string means, it does not repeat. Pass `None` to leave this unchanged.
 		:param timezone: A new timezone for the Scheduled Task (e.g., 'America/New_York'), also used to interpret starts_at. Must be a valid IANA timezone name. Pass `None` to leave this unchanged.
