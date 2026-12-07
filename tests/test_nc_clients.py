@@ -326,6 +326,42 @@ def test_cached_tools_are_only_served_to_the_client_they_were_built_with():
 	assert old.closed and not new.closed
 
 
+@_with_fakes
+def test_clients_are_closed_even_if_the_request_closing_them_is_cancelled():
+
+	async def run():
+		async with nc_clients.user_client("alice") as alice:
+			pass
+		async with nc_clients.user_client("bob") as bob:
+			pass
+		started, proceed = asyncio.Event(), asyncio.Event()
+		close = alice._session.adapter.close
+
+		async def slow_close():
+			started.set()
+			await proceed.wait()
+			await close()
+
+		alice._session.adapter.close = slow_close
+		closing = asyncio.ensure_future(nc_clients.close_idle_clients(idle_timeout=0))
+		await started.wait()
+		closing.cancel()
+		try:
+			await closing
+		except asyncio.CancelledError:
+			pass
+		else:
+			raise AssertionError("the cancellation was swallowed")
+		assert not alice.closed and not bob.closed
+		proceed.set()
+		await asyncio.gather(*nc_clients._closing)
+		return alice, bob
+
+	alice, bob = asyncio.run(run())
+	assert alice.closed and bob.closed
+	assert not nc_clients._closing
+
+
 if __name__ == "__main__":
 	for name, fn in list(globals().items()):
 		if name.startswith("test_") and callable(fn):

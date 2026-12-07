@@ -54,6 +54,8 @@ _entries: dict[str, _Entry] = {}
 # Replaced for being older than MAX_AGE, but still held by a request or not closed yet
 _retired: list[_Entry] = []
 _creating: dict[str, asyncio.Lock] = {}
+# The tasks closing clients, kept so that they are not garbage collected half way
+_closing: set[asyncio.Task] = set()
 
 
 def _key(user_id: str | None) -> str:
@@ -162,7 +164,19 @@ async def close_idle_clients(idle_timeout: float = IDLE_TIMEOUT, max_age: float 
 		closing.append(_entries.pop(key))
 		_creating.pop(key, None)
 		_forget_tools(key)
-	for entry in closing:
+	if not closing:
+		return
+	# These clients are in no list anymore, so nobody else would close them. Closing
+	# is its own task and shielded, so it goes on if the request that happens to be
+	# doing it is cancelled.
+	task = asyncio.ensure_future(_close_entries(closing))
+	_closing.add(task)
+	task.add_done_callback(_closing.discard)
+	await asyncio.shield(task)
+
+
+async def _close_entries(entries: list[_Entry]):
+	for entry in entries:
 		await _close_entry(entry)
 
 
