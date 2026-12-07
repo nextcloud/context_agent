@@ -69,7 +69,7 @@ def _build_all_tools():
 	async def build():
 		built = {}
 		# calendar opens a synchronous client for CalDAV, which needs a configured app
-		with patch('ex_app.lib.all_tools.calendar.NextcloudApp', MagicMock):
+		with patch('ex_app.lib.nc_clients.NextcloudApp', MagicMock):
 			for module_name, module in _tool_modules():
 				built[module_name] = await module.get_tools(_FakeNextcloudApp())
 		return built

@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ex_app.lib.all_tools import assignments  # noqa: E402
 from ex_app.lib.all_tools import calendar as cal  # noqa: E402
+from ex_app.lib import nc_clients  # noqa: E402
 from ex_app.lib.all_tools.lib.tz import starts_at_timestamp, user_timezone_async  # noqa: E402
 
 _user_counter = 0
@@ -150,12 +151,12 @@ class _FakeSyncNc:
 
 
 def _update_task_sync():
-	original = cal.NextcloudApp
-	cal.NextcloudApp = _FakeSyncNc
+	original = nc_clients.NextcloudApp
+	nc_clients.NextcloudApp = _FakeSyncNc
 	try:
 		tools = {t.name: t for t in asyncio.run(cal.get_tools(_FakeSyncNc()))}
 	finally:
-		cal.NextcloudApp = original
+		nc_clients.NextcloudApp = original
 	return inspect.getclosurevars(tools["update_task"].coroutine).nonlocals["update_task_sync"]
 
 

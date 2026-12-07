@@ -35,6 +35,12 @@ def timed_memoize(timeout):
 			cached_result.pop(user_id, None)
 			timestamp.pop(user_id, None)
 
+		def forget(user_id: str):
+			"""Drop the result cached for user_id, without awaiting anything."""
+			cached_result.pop(user_id, None)
+			timestamp.pop(user_id, None)
+
 		wrapper.cache_invalidate = cache_invalidate
+		wrapper.forget = forget
 		return wrapper
 	return decorator
