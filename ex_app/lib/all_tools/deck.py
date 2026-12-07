@@ -4,11 +4,16 @@ import asyncio
 import json
 import time
 from datetime import datetime, timezone
+from email.utils import formatdate
 from typing import Optional
+
+import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, destructive_if, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.session import nc_request
+from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
 # Resolving a card to its board costs one request per board the user can see, so
 # the map is kept per user and out here, rather than in the get_tools closure that
@@ -47,13 +52,50 @@ def _forget_stale_card_radii(now: float) -> None:
 		del _card_radii[user_id]
 
 
+# Deck returns at most 200 comments per request, newest first
+COMMENTS_PAGE_SIZE = 200
+MAX_COMMENT_PAGES = 25
+
+
+def _created(comment) -> float:
+	# Compared as timestamps: the offset of the server's timezone changes with daylight saving time
+	return datetime.fromisoformat(comment['creationDateTime']).timestamp()
+
+
+def _with_created_at(comments: list, tz) -> list:
+	"""Add when each comment was created in tz, next to Deck's creationDateTime in the server's timezone."""
+	for comment in comments:
+		if comment.get('creationDateTime'):
+			comment['created_at'] = datetime.fromisoformat(comment['creationDateTime']).astimezone(tz).isoformat()
+	return comments
+
+
+async def _comments_since(nc, path: str, since: int) -> list:
+	"""All comments of a card created after since, newest first, comments of one second by id."""
+	comments = {}
+	offset = 0
+	for _ in range(MAX_COMMENT_PAGES):
+		page = await nc.ocs('GET', path, params={'limit': COMMENTS_PAGE_SIZE, 'offset': offset})
+		newer = [c for c in page if _created(c) > since]
+		comments.update((c['id'], c) for c in newer)
+		if len(newer) < len(page) or len(page) < COMMENTS_PAGE_SIZE:
+			return sorted(comments.values(), key=lambda c: (_created(c), c['id']), reverse=True)
+		# Deck sorts only by creation time, so the comments of the page's last second can come in another
+		# order on the next request: start it at that second again, unless the whole page is that second
+		last_second = _created(page[-1])
+		offset += sum(1 for c in page if _created(c) > last_second) or COMMENTS_PAGE_SIZE
+	raise ValueError("This card has too many comments newer than since to list them; use a later since")
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 
 	DECK_API = f"{nc.app_cfg.endpoint}/index.php/apps/deck/api/v1.0"
 	DECK_HEADERS = {"Content-Type": "application/json", "OCS-APIREQUEST": "true"}
 
-	async def deck_request(method, path, payload=None):
-		response = await nc._session._create_adapter().request(method, f"{DECK_API}{path}", headers=DECK_HEADERS, json=payload)
+	async def deck_request(method, path, payload=None, headers=None):
+		response = await nc_request(
+			nc, method, f"{DECK_API}{path}", headers={**DECK_HEADERS, **(headers or {})}, json=payload,
+		)
 		if response.status_code >= 400:
 			# Deck explains what went wrong in a JSON body; pass that on rather than
 			# letting the caller trip over an error object where it expected a card.
@@ -282,40 +324,69 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_board_cards(board_id: int, stack_id: Optional[int] = None, archived: bool = False):
+	async def list_board_cards(
+		board_id: int,
+		stack_id: Optional[int] = None,
+		archived: bool = False,
+		modified_since: Optional[str] = None,
+		include_description: bool = True,
+	):
 		"""
 		List all cards in a Deck board with their metadata.
 		Each card includes its id and stack_id (needed for the other card tools, e.g. update_card, move_card, add_card_comment),
-		title, description, stack, labels, assignees, due date, archived status, and done status.
+		title, description, stack, labels, assignees, due date, archived status, done status,
+		and when it was last modified.
 		Use this tool to find cards when the agent only knows a card by name or context, not by id.
 		Archived cards are only listed when archived is true.
 		:param board_id: the id of the board (obtainable with list_boards)
 		:param stack_id: optional - filter to cards in this specific stack only (obtainable with list_boards)
 		:param archived: optional - true to list the archived cards instead of the active ones (default false)
-		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, due_date, archived, done, comments_count
+		:param modified_since: optional - ISO datetime; only list cards modified after it, newest first.
+			Without a UTC offset it is read in the user's timezone.
+		:param include_description: optional - false to leave out the card descriptions, which can be long
+			(default true)
+		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, due_date,
+			archived, done, comments_count, last_modified
 		"""
-		stacks = await deck_request('GET', f"/boards/{board_id}/stacks/archived" if archived else f"/boards/{board_id}/stacks")
+		tz_name = await user_timezone_async(nc)
+		profile_tz = profile_timezone(tz_name)
+		since = None
+		headers = None
+		if modified_since:
+			since = since_timestamp('modified_since', modified_since, tz_name)
+			# Deck only honours this header for the active cards; the filter below covers the archived ones.
+			headers = {'If-Modified-Since': formatdate(since, usegmt=True)}
+
+		stacks = await deck_request(
+			'GET',
+			f"/boards/{board_id}/stacks/archived" if archived else f"/boards/{board_id}/stacks",
+			headers=headers,
+		)
 
 		cards = []
 		for stack in stacks:
 			if stack_id is not None and stack['id'] != stack_id:
 				continue
 			for card in stack.get('cards', []):
+				last_modified = card.get('lastModified') or 0
+				if since is not None and last_modified <= since:
+					continue
 				labels = []
-				for label in card.get('labels', []):
+				for label in card.get('labels') or []:
 					labels.append({
 						'id': label['id'],
 						'title': label['title'],
 						'color': label['color'],
 					})
 				assignees = []
-				for assignment in card.get('assignedUsers', []):
+				for assignment in card.get('assignedUsers') or []:
 					participant = assignment.get('participant', {})
 					assignees.append({
 						'uid': participant.get('uid'),
 						'displayname': participant.get('displayname'),
 					})
-				cards.append({
+				modified_at = datetime.fromtimestamp(last_modified, profile_tz or pytz.utc) if last_modified else None
+				entry = {
 					'id': card['id'],
 					'title': card['title'],
 					'description': card.get('description', ''),
@@ -327,8 +398,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 					'archived': card.get('archived', False),
 					'done': card.get('done'),
 					'comments_count': card.get('commentsCount', 0),
-				})
-		return json.dumps(cards)
+					'last_modified': modified_at.isoformat() if modified_at else None,
+				}
+				if not include_description:
+					del entry['description']
+				cards.append((last_modified, entry))
+		if since is not None:
+			cards.sort(key=lambda c: c[0], reverse=True)
+		return json.dumps([entry for _, entry in cards])
 
 	@tool
 	@impulse(board_radius)
@@ -627,18 +704,33 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0):
+	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0, since: Optional[str] = None):
 		"""
-		List all comments on a Deck card
+		List all comments on a Deck card, newest first
 		:param card_id: the id of the card (obtainable with list_board_cards)
-		:param limit: maximum number of comments to return (default 20)
+		:param limit: maximum number of comments to return (default 20, at most 200)
 		:param offset: pagination offset (default 0)
-		:return: list of comments with id, message, author, and creation date
+		:param since: optional - ISO datetime; only list comments created after it.
+			Without a UTC offset it is read in the user's timezone.
+		:return: list of comments with id, message, author, creation date, and created_at: the creation date
+			in the user's timezone. With since: {comments: that list, truncated: true if more comments match,
+			raise offset for them}
 		"""
-		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments', params={
-			'limit': limit,
-			'offset': offset,
-		}))
+		path = f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments'
+		tz_name = await user_timezone_async(nc)
+		tz = profile_timezone(tz_name) or pytz.utc
+		if not since:
+			comments = await nc.ocs('GET', path, params={'limit': limit, 'offset': offset})
+			return json.dumps(_with_created_at(comments, tz))
+
+		limit = min(max(limit, 1), COMMENTS_PAGE_SIZE)
+		offset = max(offset, 0)
+		# all of them, so that offset works on one stable order across calls
+		matching = await _comments_since(nc, path, since_timestamp('since', since, tz_name))
+		return json.dumps({
+			'comments': _with_created_at(matching[offset:offset + limit], tz),
+			'truncated': len(matching) > offset + limit,
+		})
 
 	@tool
 	@impulse(card_radius)
