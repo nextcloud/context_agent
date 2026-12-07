@@ -13,6 +13,7 @@ into the widest radius -- so an unanswerable question makes the agent ask the
 user rather than act quietly.
 """
 import xml.etree.ElementTree as ET
+from urllib.parse import quote
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius
 from ex_app.lib.all_tools.lib.session import nc_dav_request
@@ -108,7 +109,7 @@ async def mount_type_radius(nc, path) -> ImpulseRadius:
 		response = await nc_dav_request(
 			nc,
 			'PROPFIND',
-			f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{candidate.lstrip('/')}",
+			f"{nc.app_cfg.endpoint}/remote.php/dav/files/{quote(user_id, safe='')}/{quote(candidate.lstrip('/'))}",
 			headers={"Content-Type": "application/xml; charset=utf-8", "Depth": "0"},
 			data=MOUNT_TYPE_PROPFIND,
 		)
