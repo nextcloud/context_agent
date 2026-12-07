@@ -5,7 +5,8 @@ import datetime
 import pytz
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
-from nc_py_api import AsyncNextcloudApp
+from nc_py_api import AsyncNextcloudApp, NextcloudException
+from nc_py_api.ex_app import LogLvl
 
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
@@ -18,9 +19,20 @@ from ex_app.lib.all_tools.lib.impulse import (
 	reversibility,
 )
 from ex_app.lib.all_tools.lib.tz import get_timezone, starts_at_timestamp, user_timezone_async
+from ex_app.lib.logger import log
+
+
+# the length of the title column of the Assistant chat sessions
+MAX_TITLE_LENGTH = 256
 
 
 async def get_tools(nc: AsyncNextcloudApp):
+
+	async def get_assignment_sessions() -> list[dict]:
+		# the title of a Scheduled Task is stored on its chat session
+		return await nc.ocs(
+			'GET', '/ocs/v2.php/apps/assistant/chat/sessions', params={'isAssignment': 'true'}, response_type='json'
+		)
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -64,21 +76,31 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@read_only
 	async def list_scheduled_tasks():
 		"""
-		List all assistant Scheduled Tasks by the current user.
+		List all assistant Scheduled Tasks by the current user, with their titles.
 		:return:
 		"""
 
-		return await nc.ocs('GET', f'/ocs/v2.php/apps/assistant/assignments')
+		result = await nc.ocs('GET', f'/ocs/v2.php/apps/assistant/assignments')
+		try:
+			titles = {session['assignment_id']: session['title'] for session in await get_assignment_sessions()}
+		except NextcloudException as e:
+			# the titles are optional, the list is still useful without them
+			await log(nc, LogLvl.WARNING, f'Could not get the titles of the Scheduled Tasks: {e}')
+			titles = {}
+		for assignment in result['assignments']:
+			assignment['title'] = titles.get(assignment['id'])
+		return result
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@always_confirm
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	async def update_scheduled_task(id: int, prompt: None|str = None, recurrence_rule: None|str = None, timezone: str|None = None, starts_at: None|str = None):
+	async def update_scheduled_task(id: int, title: None|str = None, prompt: None|str = None, recurrence_rule: None|str = None, timezone: str|None = None, starts_at: None|str = None):
 		"""
 		Update a assistant Scheduled Task
 		:param id: The ID of the Scheduled Task to update, you can obtain this from the list_scheduled_tasks tool
+		:param title: A new title for the Scheduled Task, e.g. "Transcribe audio files". Pass `None` to leave this unchanged.
 		:param prompt: The instructions for the AI carrying out the Scheduled Task. Pass `None` to leave this unchanged. (Do not tell the other AI to create a scheduled task here, as this is the instruction that runs as the scheduled task already. So instead of "Create a scheduled task to do X", just pass "Do X" here)
 		:param recurrence_rule: An RRule compliant with RFC 5545 that defines the recurrence rule for the Scheduled Task. For example "FREQ=DAILY;INTERVAL=1" to run the Scheduled Task every day. An empty string means, it does not repeat. Pass `None` to leave this unchanged.
 		:param timezone: A new timezone for the Scheduled Task (e.g., 'America/New_York'), also used to interpret starts_at. Must be a valid IANA timezone name. Pass `None` to leave this unchanged.
@@ -91,12 +113,30 @@ async def get_tools(nc: AsyncNextcloudApp):
 		starts_at_ts = None
 		if starts_at is not None:
 			starts_at_ts = starts_at_timestamp(starts_at, tz or await user_timezone_async(nc))
-		return await nc.ocs('PATCH', f'/ocs/v2.php/apps/assistant/assignments/{id}', json={
+		session = None
+		if title is not None:
+			title = title.strip()
+			if not title:
+				raise ValueError('The title must not be empty')
+			if len(title) > MAX_TITLE_LENGTH:
+				raise ValueError(f'The title must be at most {MAX_TITLE_LENGTH} characters')
+			session = next((s for s in await get_assignment_sessions() if s['assignment_id'] == id), None)
+			if session is None:
+				raise ValueError(f'Scheduled Task {id} has no chat session to store the title in')
+		# PATCH first: it rejects invalid recurrence rules and timezones before the title is changed
+		assignment = await nc.ocs('PATCH', f'/ocs/v2.php/apps/assistant/assignments/{id}', json={
 			'prompt': prompt,
 			'recurrence': recurrence_rule,
 			'startsAt': starts_at_ts,
 			'timezone': tz
 		})
+		if session is not None:
+			await nc.ocs(
+				'PUT', f'/ocs/v2.php/apps/assistant/chat/sessions/{session["id"]}',
+				json={'title': title}, response_type='json',
+			)
+			assignment['assignment']['title'] = title
+		return assignment
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
