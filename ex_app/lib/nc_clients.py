@@ -33,7 +33,7 @@ IDLE_TIMEOUT = 10 * 60
 
 # How long a client may live, however busy it is. This is how old the capabilities
 # a request sees can get.
-MAX_AGE = 60 * 60
+MAX_AGE = 15 * 60
 
 # The key of the client that acts as no user, only as the app itself
 APP_KEY = ""

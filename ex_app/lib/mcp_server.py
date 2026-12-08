@@ -17,6 +17,9 @@ from ex_app.lib.nc_clients import user_client
 from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_tools
 import requests
 
+# Seconds to wait for Nextcloud to tell us whose credentials a request carries
+USER_LOOKUP_TIMEOUT = 10
+
 def get_user(authorization_header: str) -> str:
 	# The same way nc_py_api derives its endpoint from the environment
 	endpoint = os.environ["NEXTCLOUD_URL"].removesuffix("/index.php").removesuffix("/")
@@ -27,6 +30,8 @@ def get_user(authorization_header: str) -> str:
 			"Ocs-Apirequest": "1",
 			"Authorization": authorization_header,
 		},
+		# Without one, a Nextcloud that never answers would hold the thread forever
+		timeout=USER_LOOKUP_TIMEOUT,
 	)
 	if response.status_code != 200:
 		raise Exception("Failed to get user info")
