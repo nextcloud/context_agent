@@ -77,14 +77,15 @@ async def user_client(user_id: str | None):
 	finally:
 		entry.in_use -= 1
 		entry.last_used = time.monotonic()
-		await close_idle_clients()
+		# Not awaited: the request does not wait for the clients of other users to close
+		_start_closing_idle_clients(IDLE_TIMEOUT, MAX_AGE)
 
 
 async def _acquire(key: str) -> _Entry:
 	entry = _entries.get(key)
 	if entry is not None and time.monotonic() - entry.created >= MAX_AGE:
 		# Nothing here awaits, so nobody can pick up the old client in between. It is
-		# closed by close_idle_clients once the requests that hold it are done.
+		# closed once the requests that hold it are done.
 		_retired.append(_entries.pop(key))
 		_forget_tools(key)
 		entry = None
@@ -146,11 +147,19 @@ def _forget_tools(key: str):
 
 
 async def close_idle_clients(idle_timeout: float = IDLE_TIMEOUT, max_age: float = MAX_AGE):
-	"""Close the clients that nobody is using and that are due.
+	"""Close the clients that nobody is using and that are due, and wait until they are closed.
 
 	Those are the ones nobody has used for idle_timeout, the ones older than max_age,
 	and the ones that were already replaced for their age.
 	"""
+	task = _start_closing_idle_clients(idle_timeout, max_age)
+	if task is not None:
+		# Shielded, so the closing goes on if the caller is cancelled
+		await asyncio.shield(task)
+
+
+def _start_closing_idle_clients(idle_timeout: float, max_age: float) -> asyncio.Task | None:
+	"""Take the clients that are due out of the registry and close them in a task of its own."""
 	now = time.monotonic()
 	idle = [
 		key for key, entry in _entries.items()
@@ -165,14 +174,14 @@ async def close_idle_clients(idle_timeout: float = IDLE_TIMEOUT, max_age: float 
 		_creating.pop(key, None)
 		_forget_tools(key)
 	if not closing:
-		return
+		return None
 	# These clients are in no list anymore, so nobody else would close them. Closing
-	# is its own task and shielded, so it goes on if the request that happens to be
-	# doing it is cancelled.
+	# is its own task, so it neither holds up the request that happens to start it
+	# nor stops if that request is cancelled.
 	task = asyncio.ensure_future(_close_entries(closing))
 	_closing.add(task)
 	task.add_done_callback(_closing.discard)
-	await asyncio.shield(task)
+	return task
 
 
 async def _close_entries(entries: list[_Entry]):

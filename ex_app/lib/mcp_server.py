@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2024 LangChain, Inc.
 # SPDX-License-Identifier: MIT
+import os
 import time
 import asyncio
 import inspect
@@ -16,7 +17,9 @@ from ex_app.lib.nc_clients import user_client
 from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_tools
 import requests
 
-def get_user(authorization_header: str, endpoint: str) -> str:
+def get_user(authorization_header: str) -> str:
+	# The same way nc_py_api derives its endpoint from the environment
+	endpoint = os.environ["NEXTCLOUD_URL"].removesuffix("/index.php").removesuffix("/")
 	response = requests.get(
 		f"{endpoint}/ocs/v2.php/cloud/user",
 		headers={
@@ -36,9 +39,7 @@ class UserAuthMiddleware(Middleware):
 		authorization_header = get_http_headers().get("authorization")
 		if authorization_header is None:
 			raise Exception("Authorization header is missing/invalid")
-		async with user_client(None) as app_nc:
-			endpoint = app_nc.app_cfg.endpoint
-		user = await asyncio.to_thread(get_user, authorization_header, endpoint)
+		user = await asyncio.to_thread(get_user, authorization_header)
 		if not user:
 			raise Exception("Failed to get user info")
 		# The client is shared by all requests of the user and closed once they stop

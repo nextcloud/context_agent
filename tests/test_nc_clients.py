@@ -237,6 +237,11 @@ def _age(user, seconds):
 	nc_clients._entries[user].created -= seconds
 
 
+async def _closing_done():
+	"""Wait for the clients that a finished request left to be closed in the background."""
+	await asyncio.gather(*nc_clients._closing)
+
+
 @_with_fakes
 def test_a_client_past_its_max_age_is_replaced():
 
@@ -248,6 +253,7 @@ def test_a_client_past_its_max_age_is_replaced():
 			assert new is not old
 			assert not new.closed
 		# closed by the first request to finish after the replacement
+		await _closing_done()
 		assert old.closed
 		async with nc_clients.user_client("alice") as again:
 			assert again is new
@@ -272,6 +278,7 @@ def test_a_replaced_client_stays_open_for_the_requests_that_hold_it():
 			# and it still gets its own twin, not a new one that nobody closes
 			assert await nc_clients.sync_client(old) is twin
 			assert await nc_clients.sync_client(new) is not twin
+		await _closing_done()
 		assert old.closed and twin.closed
 		assert not new.closed
 		assert nc_clients._entries["alice"].nc is new
@@ -290,6 +297,7 @@ def test_an_unused_client_past_its_max_age_is_closed():
 		async with nc_clients.user_client("bob") as bob:
 			_age("alice", nc_clients.MAX_AGE)
 			_age("bob", nc_clients.MAX_AGE)
+		await _closing_done()
 		return alice, bob
 
 	alice, bob = asyncio.run(run())
@@ -317,6 +325,7 @@ def test_cached_tools_are_only_served_to_the_client_they_were_built_with():
 					assert await cached(old) == [old]
 					assert await cached(new) == [new]
 					assert await cached(new) == [new]
+			await _closing_done()
 			return old, new
 
 		old, new = asyncio.run(run())
@@ -359,6 +368,35 @@ def test_clients_are_closed_even_if_the_request_closing_them_is_cancelled():
 
 	alice, bob = asyncio.run(run())
 	assert alice.closed and bob.closed
+	assert not nc_clients._closing
+
+
+@_with_fakes
+def test_a_request_does_not_wait_for_the_clients_it_leaves_to_be_closed():
+
+	async def run():
+		async with nc_clients.user_client("alice") as alice:
+			pass
+		proceed = asyncio.Event()
+		close = alice._session.adapter.close
+
+		async def slow_close():
+			await proceed.wait()
+			await close()
+
+		alice._session.adapter.close = slow_close
+		async with nc_clients.user_client("bob") as bob:
+			# alice is due when the request of bob ends
+			_age("alice", nc_clients.MAX_AGE)
+		# the request of bob is done, although alice is still being closed
+		assert not alice.closed
+		assert "alice" not in nc_clients._entries
+		proceed.set()
+		await _closing_done()
+		return alice, bob
+
+	alice, bob = asyncio.run(run())
+	assert alice.closed and not bob.closed
 	assert not nc_clients._closing
 
 
