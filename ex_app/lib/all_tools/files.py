@@ -20,6 +20,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	reversibility,
 )
 from ex_app.lib.all_tools.lib.files import (
+	MAX_FILE_SIZE,
 	count_file_tree,
 	format_fs_node,
 	get_file_content_from_int_link,
@@ -126,17 +127,37 @@ async def get_tools(nc: AsyncNextcloudApp):
 		_validate_path(file_path)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
+		# Streamed, so the body is only read for a text file within the limit
 		response = await nc_dav_request(nc, 'GET', _dav_file_url(nc, user_id, file_path), headers={
 			"Content-Type": "application/json",
-		})
+		}, stream=True)
+		try:
+			response.raise_for_status()
+			parseable = is_parseable(response.headers.get('Content-Type', ''))
+			if not parseable:
+				length = response.headers.get('Content-Length', '')
+				if length.isdigit() and int(length) > MAX_FILE_SIZE:
+					return f'Failed to read the file: it is too large to download at {length} bytes, the limit is {MAX_FILE_SIZE} bytes'
+				# Without a Content-Length the size is only known while reading
+				content = b''
+				async for chunk in await response.iter_content(chunk_size=8192):
+					content += chunk
+					if len(content) > MAX_FILE_SIZE:
+						return f'Failed to read the file: it is too large to download, the limit is {MAX_FILE_SIZE} bytes'
+				# Nextcloud sends text files with charset=UTF-8, other files have none
+				text = content.decode(response.encoding or 'utf-8', errors='replace')
+		finally:
+			await response.close()
 
-		response.raise_for_status()
-		if is_parseable(response.headers.get('Content-Type', '')):
+		if parseable:
 			try:
-				return await parse_file_text(nc, file_path=file_path)
+				text = await parse_file_text(nc, file_path=file_path)
 			except RuntimeError as e:
 				return f'Failed to read the file: {e}'
-		return response.text
+		size = len(text.encode('utf-8'))
+		if size > MAX_FILE_SIZE:
+			return f'Failed to read the file: its text is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes'
+		return text
 
 	@tool
 	@impulse(ImpulseRadius.SELF)

@@ -280,10 +280,10 @@ async def get_file_contents(nc: AsyncNextcloudApp, fsnode: FsNode) -> str:
 		# The limit is for the text, a PDF is often much larger than its text
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
-			raise RuntimeError(f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes')
+			raise RuntimeError(f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes')
 		return text
 	if fsnode.info.content_length > MAX_FILE_SIZE:
-		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes')
+		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, the limit is {MAX_FILE_SIZE} bytes')
 	if not any(t in fsnode.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS):
 		raise RuntimeError(f'File id {fsnode.info.fileid} is of content type {fsnode.info.mimetype} so cannot be displayed as text')
 	files_handle = AsyncFilesAPI(nc._session)

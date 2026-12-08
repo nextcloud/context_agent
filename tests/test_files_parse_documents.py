@@ -28,13 +28,31 @@ PARSE_FILE = '/ocs/v2.php/apps/assistant/api/v1/parse-file'
 
 
 class _FakeResponse:
-	def __init__(self, content_type, text):
+	"""A streamed response: the body is only read when text is awaited."""
+
+	def __init__(self, nc, content_type, body):
+		self._nc = nc
+		self._body = body if isinstance(body, bytes) else body.encode('utf-8')
 		self.status_code = 200
-		self.headers = {'Content-Type': content_type}
-		self.text = text
+		self.headers = {'Content-Type': content_type, 'Content-Length': str(len(self._body))}
+		self.encoding = 'UTF-8' if content_type.startswith('text/') else None
+		self.closed = False
 
 	def raise_for_status(self):
-		pass
+		if self._nc.http_error:
+			raise self._nc.http_error
+
+	async def iter_content(self, chunk_size):
+		self._nc.calls.append(('DAV', 'body'))
+
+		async def chunks():
+			for start in range(0, len(self._body), chunk_size):
+				self._nc.bytes_read = start + chunk_size
+				yield self._body[start:start + chunk_size]
+		return chunks()
+
+	async def close(self):
+		self.closed = True
 
 
 class _FakeDavAdapter:
@@ -43,13 +61,22 @@ class _FakeDavAdapter:
 
 	async def request(self, method, url, headers=None, **kwargs):
 		self._nc.calls.append(('DAV', method))
-		return _FakeResponse(self._nc.content_type, 'raw body')
+		assert kwargs.get('stream'), 'the file is downloaded before its type and size are known'
+		self._nc.response = _FakeResponse(self._nc, self._nc.content_type, self._nc.raw_body)
+		if self._nc.content_length is not None:
+			self._nc.response.headers['Content-Length'] = self._nc.content_length
+		return self._nc.response
 
 
 class _FakeAsyncNc:
-	def __init__(self, content_type='text/plain', parsed='The minutes', parse_error=None):
+	def __init__(self, content_type='text/plain', parsed='The minutes', parse_error=None, raw_body='raw body', content_length=None, http_error=None):
 		self.calls = []
 		self.content_type = content_type
+		self.raw_body = raw_body
+		self.content_length = content_length
+		self.http_error = http_error
+		self.bytes_read = 0
+		self.response = None
 		self.parsed = parsed
 		self.parse_error = parse_error
 		self.app_cfg = SimpleNamespace(endpoint='http://nc.test')
@@ -79,12 +106,67 @@ def test_get_file_content_returns_the_text_of_a_pdf():
 	nc = _FakeAsyncNc(content_type=PDF)
 	assert _get_file_content(nc, '/Documents/minutes.pdf') == 'The minutes'
 	assert ('OCS', 'POST', {'filePath': '/Documents/minutes.pdf'}) in nc.calls
+	# the Assistant app reads the document on the server, so it is not downloaded
+	assert ('DAV', 'body') not in nc.calls, nc.calls
+	assert nc.response.closed
 
 
 def test_get_file_content_returns_a_text_file_as_it_is():
 	nc = _FakeAsyncNc(content_type='text/plain; charset=utf-8')
 	assert _get_file_content(nc, '/notes.txt') == 'raw body'
 	assert all(call[0] == 'DAV' for call in nc.calls), nc.calls
+
+
+def test_get_file_content_refuses_a_too_large_text_file():
+	nc = _FakeAsyncNc(raw_body='x' * (files_lib.MAX_FILE_SIZE + 1))
+	result = _get_file_content(nc, '/huge.txt')
+	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+
+
+def test_get_file_content_refuses_a_too_large_file_without_downloading_it():
+	nc = _FakeAsyncNc(content_length=str(files_lib.MAX_FILE_SIZE + 1))
+	result = _get_file_content(nc, '/huge.log')
+	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+	assert f'the limit is {files_lib.MAX_FILE_SIZE} bytes' in result, result
+	assert ('DAV', 'body') not in nc.calls, nc.calls
+	assert nc.response.closed
+
+
+def test_get_file_content_stops_reading_a_too_large_file_without_a_content_length():
+	nc = _FakeAsyncNc(raw_body='x' * (files_lib.MAX_FILE_SIZE * 10), content_length='')
+	result = _get_file_content(nc, '/huge.txt')
+	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+	assert nc.bytes_read < files_lib.MAX_FILE_SIZE * 2, nc.bytes_read
+	assert nc.response.closed
+
+
+def test_get_file_content_reads_a_file_without_a_charset():
+	nc = _FakeAsyncNc(content_type='image/png', raw_body=b'\x89PNG\r\n')
+	assert _get_file_content(nc, '/pic.png') == '�PNG\r\n'
+
+
+def test_get_file_content_refuses_a_too_long_text_of_a_pdf():
+	nc = _FakeAsyncNc(content_type=PDF, parsed='x' * (files_lib.MAX_FILE_SIZE + 1))
+	result = _get_file_content(nc, '/Documents/long.pdf')
+	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+
+
+def test_get_file_content_returns_a_text_at_the_limit():
+	nc = _FakeAsyncNc(raw_body='x' * files_lib.MAX_FILE_SIZE)
+	assert _get_file_content(nc, '/notes.txt') == 'x' * files_lib.MAX_FILE_SIZE
+
+
+def test_get_file_content_closes_the_response_on_an_error():
+	error = RuntimeError('404 Not Found')
+	nc = _FakeAsyncNc(http_error=error)
+	try:
+		_get_file_content(nc, '/missing.txt')
+	except RuntimeError as e:
+		assert e is error
+	else:
+		raise AssertionError('the error was not raised')
+	assert ('DAV', 'body') not in nc.calls, nc.calls
+	assert nc.response.closed
 
 
 class _FakeOcsResponse:
