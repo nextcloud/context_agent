@@ -7,7 +7,7 @@ Run standalone (needs the AppAPI env, e.g. `set -a; source test.env; set +a`):
 	PYTHONPATH=. .venv/bin/python tests/test_schedule_event_payload.py
 
 or via pytest when available. The network layer is stubbed: NextcloudApp inside
-get_tools is replaced with a fake, and the ICS payload handed to CalDAV
+the calendar tools is replaced with a fake, and the ICS payload handed to CalDAV
 add_event is captured. This is the layer the all-day regression (PR 257 review)
 lived at — a dav roundtrip only proves an event got created, not its shape.
 """
@@ -24,6 +24,7 @@ except ImportError:  # standalone mode, see __main__ block
 	pytest = None
 
 from ex_app.lib.all_tools import calendar as cal  # noqa: E402
+from ex_app.lib import nc_clients  # noqa: E402
 
 CAPTURED = {}
 
@@ -74,7 +75,7 @@ _FakeNcImpl.cal = _FakeCal()
 
 
 def _schedule_event_sync():
-	cal.NextcloudApp = lambda: _FakeNcImpl()
+	nc_clients.NextcloudApp = lambda: _FakeNcImpl()
 	tools = asyncio.run(cal.get_tools(_FakeNcImpl()))
 	by_name = {t.name: t for t in tools}
 	wrapper = getattr(by_name["schedule_event"], "coroutine", None) or by_name["schedule_event"].func

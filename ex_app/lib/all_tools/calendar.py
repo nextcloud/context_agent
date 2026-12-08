@@ -12,7 +12,7 @@ import pytz
 from icalendar import Event as ICalendarEvent, vCalAddress, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
-from nc_py_api import AsyncNextcloudApp, NextcloudApp
+from nc_py_api import AsyncNextcloudApp
 import xml.etree.ElementTree as ET
 import vobject
 
@@ -21,14 +21,15 @@ from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destr
 from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
 from ex_app.lib.all_tools.lib.session import nc_dav_request
+from ex_app.lib.nc_clients import sync_client
 
 
 EMAIL_ADDRESS = re.compile(r'[^\s@:;,<>"]+@[^\s@:;,<>"]+')
 
 
 async def get_tools(nc: AsyncNextcloudApp):
-	ncSync = NextcloudApp()
-	ncSync.set_user(await nc.user)
+	# Shared with all calendar tools of the user, and closed together with nc
+	ncSync = await sync_client(nc)
 
 	CALENDAR_PROPFIND = (
 		'<?xml version="1.0" encoding="UTF-8"?>'

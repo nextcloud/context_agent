@@ -25,6 +25,7 @@ from ex_app.lib.agent import react
 from ex_app.lib.errors import UserFacingError
 from ex_app.lib.logger import format_exception_with_ocs_body, log, logger
 from ex_app.lib.mcp_server import UserAuthMiddleware, ToolListMiddleware
+from ex_app.lib.nc_clients import user_client
 from ex_app.lib.provider import provider, multimodal_provider
 from ex_app.lib.all_tools.lib.impulse import (
     DEFAULT_DESTRUCTIVE_THRESHOLD,
@@ -432,10 +433,6 @@ async def handle_task(task, nc: AsyncNextcloudApp):
 
 async def _handle_task(task, nc: AsyncNextcloudApp):
     try:
-        nextcloud = AsyncNextcloudApp()
-        if task['userId']:
-            await nextcloud.set_user(task['userId'])
-
         stream_updates_enabled = task.get('preferStreaming', None) is True
         stream_update_failed = False
 
@@ -454,7 +451,10 @@ async def _handle_task(task, nc: AsyncNextcloudApp):
                 tb_str = await format_exception_with_ocs_body(stream_err)
                 await log(nc, LogLvl.WARNING, "Error streaming intermediate task result: " + tb_str)
 
-        output = await react(task, nextcloud, stream_output=stream_output if stream_updates_enabled else None)
+        # The client is shared by all tasks of the user and closed once they stop
+        # coming; see nc_clients
+        async with user_client(task['userId'] or None) as nextcloud:
+            output = await react(task, nextcloud, stream_output=stream_output if stream_updates_enabled else None)
     except Exception as e:  # noqa
         try:
             tb_str = await format_exception_with_ocs_body(e)

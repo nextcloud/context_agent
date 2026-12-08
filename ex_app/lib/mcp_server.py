@@ -1,29 +1,37 @@
 # SPDX-FileCopyrightText: 2024 LangChain, Inc.
 # SPDX-License-Identifier: MIT
+import os
 import time
 import asyncio
 import inspect
 from functools import wraps
 
 from fastmcp.server.dependencies import get_context
-from nc_py_api import AsyncNextcloudApp, NextcloudApp
 from fastmcp.server.middleware import Middleware, MiddlewareContext, CallNext
 from fastmcp.server.dependencies import get_http_headers
 from fastmcp.tools import FunctionTool, Tool
 from langchain_core.tools.base import _get_runnable_config_param
 from mcp import types as mt
 from ex_app.lib.all_tools.lib.impulse import StaticClassification, static_classification
+from ex_app.lib.nc_clients import user_client
 from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_tools
 import requests
 
-def get_user(authorization_header: str, nc: AsyncNextcloudApp) -> str:
+# Seconds to wait for Nextcloud to tell us whose credentials a request carries
+USER_LOOKUP_TIMEOUT = 10
+
+def get_user(authorization_header: str) -> str:
+	# The same way nc_py_api derives its endpoint from the environment
+	endpoint = os.environ["NEXTCLOUD_URL"].removesuffix("/index.php").removesuffix("/")
 	response = requests.get(
-		f"{nc.app_cfg.endpoint}/ocs/v2.php/cloud/user",
+		f"{endpoint}/ocs/v2.php/cloud/user",
 		headers={
 			"Accept": "application/json",
 			"Ocs-Apirequest": "1",
 			"Authorization": authorization_header,
 		},
+		# Without one, a Nextcloud that never answers would hold the thread forever
+		timeout=USER_LOOKUP_TIMEOUT,
 	)
 	if response.status_code != 200:
 		raise Exception("Failed to get user info")
@@ -36,11 +44,14 @@ class UserAuthMiddleware(Middleware):
 		authorization_header = get_http_headers().get("authorization")
 		if authorization_header is None:
 			raise Exception("Authorization header is missing/invalid")
-		nc = AsyncNextcloudApp()
-		user = get_user(authorization_header, nc)
-		await nc.set_user(user)
-		context.fastmcp_context.set_state("nextcloud", nc)
-		return await call_next(context)
+		user = await asyncio.to_thread(get_user, authorization_header)
+		if not user:
+			raise Exception("Failed to get user info")
+		# The client is shared by all requests of the user and closed once they stop
+		# coming; see nc_clients
+		async with user_client(user) as nc:
+			context.fastmcp_context.set_state("nextcloud", nc)
+			return await call_next(context)
 
 
 LAST_MCP_TOOL_UPDATE = 0
