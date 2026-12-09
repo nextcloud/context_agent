@@ -14,6 +14,7 @@ from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
+	confirmation_labels,
 	destructive,
 	impulse,
 	item_count,
@@ -174,6 +175,37 @@ async def get_tools(nc: AsyncNextcloudApp):
 		conv_map = {conv.display_name: conv for conv in conversations}
 		return conv_map[conversation_name].token
 
+	async def _get_poll(token: str, poll_id: int) -> dict:
+		return await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/poll/{token}/{poll_id}')
+
+	async def message_label(conversation_name, message_id):
+		"""Name the message by what Talk holds under this id, not by what the model says it is."""
+		token = await _get_token(conversation_name)
+		# Talk has no endpoint for one message alone; its context with limit 0 is just that message.
+		context = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{token}/{message_id}/context', params={'limit': 0})
+		message = next((m for m in context if m.get('id') == int(message_id)), None)
+		if message is None:
+			raise ValueError(f'Message {message_id} is not in conversation "{conversation_name}"')
+		# The label is cut to a short line where it is shown, so the whole text can go.
+		text = resolve_mentions(message.get('message', ''), message.get('messageParameters'))
+		return {'message': text, 'author': message.get('actorDisplayName'), 'conversation': conversation_name}
+
+	async def poll_label(conversation_name, poll_id):
+		"""Name the poll by its question as Talk holds it under this id."""
+		poll = await _get_poll(await _get_token(conversation_name), poll_id)
+		return {'poll': poll.get('question'), 'conversation': conversation_name}
+
+	async def poll_vote_label(conversation_name, poll_id, option_ids):
+		"""Name the poll and the options voted for: the call names them only by their index."""
+		poll = await _get_poll(await _get_token(conversation_name), poll_id)
+		options = poll.get('options') or []
+		# Hooks see the arguments before they are validated, so one option can come as a bare index.
+		indices = option_ids if isinstance(option_ids, list) else [option_ids]
+		if not indices or any(not 0 <= int(i) < len(options) for i in indices):
+			raise ValueError(f'Poll {poll_id} has no option {option_ids!r}')
+		chosen = [str(options[int(i)]) for i in indices]
+		return {'poll': poll.get('question'), 'options': chosen, 'conversation': conversation_name}
+
 	# --- Conversations & Messages (enhanced existing tools) ---
 
 	@tool
@@ -318,6 +350,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(message_label)
 	async def add_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Add an emoji reaction to a message in a Talk conversation
@@ -336,6 +369,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(message_label)
 	async def remove_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Remove an emoji reaction from a message in a Talk conversation.
@@ -373,6 +407,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(message_label)
 	async def reply_to_message(conversation_name: str, message_id: int, message: str, silent: bool = False):
 		"""
 		Send a message as a reply to another message in a Talk conversation.
@@ -426,12 +461,13 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:return: poll data including question, options (0-based, e.g. [0] refers to the first option, [2] refers to the third option, etc.), votes, status, and who voted
 		"""
 		token = await _get_token(conversation_name)
-		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/poll/{token}/{poll_id}'))
+		return json.dumps(await _get_poll(token, poll_id))
 
 	@tool
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(poll_vote_label)
 	async def vote_on_poll(conversation_name: str, poll_id: int, option_ids: list[int]):
 		"""
 		Vote on a poll in a Talk conversation.
@@ -450,6 +486,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(poll_label)
 	async def close_poll(conversation_name: str, poll_id: int):
 		"""
 		Close a poll so no more votes can be cast. Only the poll creator or a moderator can close a poll.
