@@ -90,6 +90,7 @@ class CallClassifications:
 					classification.item_count is not None
 					and classification.item_count < self._policy.count_limit
 				)
+				call['unchecked'] = sorted(classification.unchecked)
 			annotated.append(call)
 		return annotated
 
@@ -155,13 +156,16 @@ async def get_graph(
 		if is_always_allowed(tool):
 			return ALLOWED_CALL
 		call_args = tool_call.get("args") or {}
+		failed: set[str] = set()
 		radius, destroys, reversibility, item_count = await asyncio.gather(
-			classify_tool_call(tool, call_args),
-			classify_destructive(tool, call_args),
-			classify_reversibility(tool, call_args),
-			classify_item_count(tool, call_args, policy.count_limit),
+			classify_tool_call(tool, call_args, failed=failed),
+			classify_destructive(tool, call_args, failed=failed),
+			classify_reversibility(tool, call_args, failed=failed),
+			classify_item_count(tool, call_args, policy.count_limit, failed=failed),
 		)
-		return CallClassification(radius, destroys, reversibility, item_count, is_always_confirmed(tool))
+		return CallClassification(
+			radius, destroys, reversibility, item_count, is_always_confirmed(tool), unchecked=frozenset(failed),
+		)
 
 	async def classify_pending_calls(state: AgentState) -> list[CallClassification]:
 		"""What the hooks make of each pending tool call.
@@ -183,7 +187,8 @@ async def get_graph(
 			      f", {classification.reversibility.name.lower()}, {item_count} items"
 			      f"{', destroys something' if classification.destroys else ''}"
 			      f"{', always confirmed' if classification.always else ''}"
-			      f"{', always allowed' if classification.allowed else ''}")
+			      f"{', always allowed' if classification.allowed else ''}"
+			      f"{', could not check ' + '/'.join(sorted(classification.unchecked)) if classification.unchecked else ''}")
 			classifications.record(tool_call, classification)
 			calls.append(classification)
 		return calls
