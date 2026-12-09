@@ -7,13 +7,24 @@ import time
 from datetime import datetime, timezone
 from email.utils import formatdate
 from typing import Optional
+from urllib.parse import quote
 
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, destructive_if, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_labels,
+	destructive,
+	destructive_if,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
@@ -215,16 +226,23 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""Sharing a board exposes every card on it, archived ones included."""
 		return await count_cards(board_id, count_limit)
 
-	async def find_user_acl(board_id, user_id):
-		"""The entry of a board's access control list that shares it with the user, if any."""
+	async def find_live_board(board_id):
+		"""The board as the board list has it: with its title and access control list."""
 		for board in await list_live_boards():
 			if board.get('id') == int(board_id):
-				for entry in board.get('acl') or []:
-					participant = entry.get('participant') or {}
-					if entry.get('type') == 0 and participant.get('uid') == user_id:
-						return entry
-				return None
+				return board
 		raise ValueError(f'No board with id {board_id!r}')
+
+	def user_acl(board, user_id):
+		"""The entry of a board's access control list that shares it with the user, if any."""
+		for entry in board.get('acl') or []:
+			participant = entry.get('participant') or {}
+			if entry.get('type') == 0 and participant.get('uid') == user_id:
+				return entry
+		return None
+
+	async def find_user_acl(board_id, user_id):
+		return user_acl(await find_live_board(board_id), user_id)
 
 	def check_comment_length(message):
 		"""Deck rejects comments over 1000 characters, on update with a bare HTTP 500."""
@@ -263,6 +281,80 @@ async def get_tools(nc: AsyncNextcloudApp):
 			return Reversibility.IRREVERSIBLE
 		return Reversibility.REVERSIBLE
 
+	async def find_card(board_id, stack_id, card_id):
+		"""The card with its stack and board, as Deck holds them under these ids."""
+		board, stack, card = await asyncio.gather(
+			deck_request('GET', f'/boards/{board_id}'),
+			deck_request('GET', f'/boards/{board_id}/stacks/{stack_id}'),
+			deck_request('GET', f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}'),
+		)
+		# Deck finds a card by its id alone, so ids that do not belong together
+		# would name a card on one board while the call files it under another.
+		if stack.get('boardId') != int(board_id) or card.get('stackId') != int(stack_id):
+			raise ValueError(f'Card {card_id} is not in stack {stack_id} of board {board_id}')
+		return board, stack, card
+
+	def name_card(board, stack, card):
+		return {'card': card.get('title'), 'stack': stack.get('title'), 'board': board.get('title')}
+
+	async def user_name(user_id):
+		"""The user's display name, or their account id when it cannot be read."""
+		try:
+			user = await nc.ocs('GET', f'/ocs/v2.php/cloud/users/{quote(str(user_id), safe="")}')
+			return user.get('displayname') or str(user_id)
+		except Exception:  # noqa: BLE001 - the account id still names them
+			return str(user_id)
+
+	async def card_label(board_id, stack_id, card_id):
+		"""Name the card by what Deck holds under these ids, not by what the model says it is."""
+		return name_card(*await find_card(board_id, stack_id, card_id))
+
+	async def card_move_label(board_id, stack_id, card_id, target_stack_id):
+		"""Name the card and the stack it goes to: the target is an id as well."""
+		(board, stack, card), target = await asyncio.gather(
+			find_card(board_id, stack_id, card_id),
+			deck_request('GET', f'/boards/{board_id}/stacks/{target_stack_id}'),
+		)
+		if target.get('boardId') != int(board_id):
+			raise ValueError(f'Stack {target_stack_id} is not on board {board_id}')
+		return {**name_card(board, stack, card), 'target_stack': target.get('title')}
+
+	async def card_tag_label(board_id, stack_id, card_id, label_id):
+		"""Name the card and the board label added to or removed from it."""
+		board, stack, card = await find_card(board_id, stack_id, card_id)
+		tag = next((tag for tag in board.get('labels') or [] if tag.get('id') == int(label_id)), None)
+		if tag is None:
+			raise ValueError(f'No label {label_id} on board {board_id}')
+		return {**name_card(board, stack, card), 'card_label': tag.get('title')}
+
+	async def card_user_label(board_id, stack_id, card_id, user_id):
+		"""Name the card and who is assigned to it or taken off it."""
+		(board, stack, card), name = await asyncio.gather(find_card(board_id, stack_id, card_id), user_name(user_id))
+		return {**name_card(board, stack, card), 'user': name}
+
+	async def board_label(board_id):
+		"""Name the board a new stack goes on."""
+		board = await deck_request('GET', f'/boards/{board_id}')
+		return {'board': board.get('title')}
+
+	async def stack_label(board_id, stack_id):
+		"""Name the stack by its current title, which a rename is about to replace."""
+		board, stack = await asyncio.gather(
+			deck_request('GET', f'/boards/{board_id}'),
+			deck_request('GET', f'/boards/{board_id}/stacks/{stack_id}'),
+		)
+		# Deck finds a stack by its id alone, whatever board the path names.
+		if stack.get('boardId') != int(board_id):
+			raise ValueError(f'Stack {stack_id} is not on board {board_id}')
+		return {'stack': stack.get('title'), 'board': board.get('title')}
+
+	async def board_share_label(board_id, user_id):
+		"""Name the board and who gains or loses it, by display name rather than account id."""
+		board = await find_live_board(board_id)
+		name = ((user_acl(board, user_id) or {}).get('participant') or {}).get('displayname')
+		# Somebody the board is not shared with yet is not on its list to read the name off.
+		return {'board': board.get('title'), 'user': name or await user_name(user_id)}
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
@@ -298,6 +390,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can read and copy the board right away; unsharing it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(board_size)
+	@confirmation_labels(board_share_label)
 	async def share_board(board_id: int, user_id: str, can_edit: bool = True, can_share: bool = False, can_manage: bool = False):
 		"""
 		Share a Deck board with a user account
@@ -326,6 +419,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The share can be made again just like it was.
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(board_size)
+	@confirmation_labels(board_share_label)
 	async def unshare_board(board_id: int, user_id: str):
 		"""
 		Stop sharing a Deck board with a user account
@@ -429,6 +523,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(stack_label)
 	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None):
 		"""
 		Create a new card in a list of a kanban board in the Nextcloud Deck app.
@@ -465,6 +560,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_tag_label)
 	async def add_card_label(board_id: int, stack_id: int, card_id: int, label_id: int):
 		"""
 		Add a label to a card
@@ -482,6 +578,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(assignment_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_user_label)
 	async def assign_card_to_user(board_id: int, stack_id: int, card_id: int, user_id: str):
 		"""
 		Assign a card to a user
@@ -501,6 +598,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Deck keeps deleted cards around for undoing the deletion.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
+	@confirmation_labels(card_label)
 	async def delete_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Delete a card from a board
@@ -516,6 +614,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive_if(card_update_overwrites)
 	@reversibility(card_update_reversibility)
 	@item_count(1)
+	@confirmation_labels(card_label)
 	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None, done: Optional[bool] = None):
 		"""
 		Update the title, description, start date, due date or done status of a card. Fields that are left out stay as they are.
@@ -586,6 +685,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_move_label)
 	async def move_card(board_id: int, stack_id: int, card_id: int, target_stack_id: int):
 		"""
 		Move a card to another stack of the same board. The card is placed at the bottom of the target stack.
@@ -609,6 +709,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_label)
 	async def archive_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Archive a card. Archived cards are hidden from the board but can be unarchived again.
@@ -623,6 +724,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_label)
 	async def unarchive_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Unarchive a previously archived card, making it visible on the board again.
@@ -637,6 +739,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_tag_label)
 	async def remove_card_label(board_id: int, stack_id: int, card_id: int, label_id: int):
 		"""
 		Remove a label from a card
@@ -654,6 +757,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(card_user_label)
 	async def unassign_user_from_card(board_id: int, stack_id: int, card_id: int, user_id: str):
 		"""
 		Remove a user's assignment from a card
@@ -673,6 +777,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(board_label)
 	async def create_stack(board_id: int, title: str):
 		"""
 		Create a new stack (list/column) on a board. The stack is added after the existing stacks.
@@ -693,6 +798,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(stack_label)
 	async def rename_stack(board_id: int, stack_id: int, title: str):
 		"""
 		Rename a stack (list/column) on a board
@@ -721,6 +827,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Deck keeps deleted stacks around for undoing the deletion.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(stack_size)
+	@confirmation_labels(stack_label)
 	async def delete_stack(board_id: int, stack_id: int):
 		"""
 		Delete a stack (list/column) from a board, together with all cards on it
