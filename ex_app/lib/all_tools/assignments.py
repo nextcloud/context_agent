@@ -11,6 +11,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
 	always_confirm,
+	confirmation_labels,
 	destructive,
 	impulse,
 	item_count,
@@ -21,6 +22,15 @@ from ex_app.lib.all_tools.lib.tz import get_timezone, starts_at_timestamp, user_
 
 
 async def get_tools(nc: AsyncNextcloudApp):
+
+	async def scheduled_task_label(id):
+		"""Name the Scheduled Task by the title the assistant holds for this id."""
+		# The assistant keeps the title on the task's chat session, not on the task itself,
+		# and answers for sessions in plain JSON rather than OCS.
+		sessions = await nc.ocs('GET', '/ocs/v2.php/apps/assistant/chat/sessions', params={'isAssignment': 'true'}, response_type='json')
+		title = next((session.get('title') for session in sessions if session.get('assignment_id') == int(id)), None)
+		# A session without a title names nothing, so the task is shown as it was before.
+		return {'scheduled_task': title} if title else None
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -75,6 +85,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@always_confirm
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(scheduled_task_label)
 	async def update_scheduled_task(id: int, prompt: None|str = None, recurrence_rule: None|str = None, timezone: str|None = None, starts_at: None|str = None):
 		"""
 		Update a assistant Scheduled Task
@@ -103,6 +114,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(scheduled_task_label)
 	async def delete_scheduled_task(id: int):
 		"""
 		Delete a recurring Assistant Scheduled Task
