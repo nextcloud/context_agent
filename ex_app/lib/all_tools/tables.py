@@ -5,7 +5,16 @@ from typing import Optional
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_labels,
+	destructive,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -55,11 +64,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""The title and emoji it replaces are not kept anywhere; archiving can simply be toggled back."""
 		return Reversibility.IRREVERSIBLE if title is not None or emoji is not None else Reversibility.REVERSIBLE
 
-	async def column_table_id(column_id):
+	async def find_column(column_id):
 		column = await tables_get(f'/columns/{int(column_id)}')
 		if not isinstance(column, dict) or column.get('tableId') is None:
 			raise ValueError(f'Could not resolve column {column_id!r} to a table')
-		return column['tableId']
+		return column
+
+	async def column_table_id(column_id):
+		return (await find_column(column_id))['tableId']
 
 	async def column_radius(column_id):
 		"""A column belongs to a table, and reaches whoever that table reaches."""
@@ -79,12 +91,27 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""Deleting a column empties its cell in every row of the table."""
 		return 1 + await table_rows(await column_table_id(column_id))
 
-	async def row_radius(row_id):
-		"""A row belongs to a table, and reaches whoever that table reaches."""
+	async def row_table_id(row_id):
 		row = await tables_get(f'/rows/{int(row_id)}')
 		if not isinstance(row, dict) or row.get('tableId') is None:
 			raise ValueError(f'Could not resolve row {row_id!r} to a table')
-		return await table_radius(row['tableId'])
+		return row['tableId']
+
+	async def row_radius(row_id):
+		"""A row belongs to a table, and reaches whoever that table reaches."""
+		return await table_radius(await row_table_id(row_id))
+
+	async def table_label(table_id):
+		"""Name the table by what Tables holds under the id, not by a title the model passes."""
+		return {'table': (await find_table(table_id)).get('title')}
+
+	async def column_label(column_id):
+		column = await find_column(column_id)
+		return {'column': column.get('title'), 'table': (await find_table(column['tableId'])).get('title')}
+
+	async def row_label(row_id):
+		"""Rows have no name of their own, so the id and its table are all there is to show."""
+		return {'row': str(int(row_id)), 'table': (await find_table(await row_table_id(row_id))).get('title')}
 
 	# --- Tables ---
 
@@ -132,6 +159,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(table_radius)
 	@reversibility(table_update_reversibility)
 	@item_count(1)
+	@confirmation_labels(table_label)
 	async def update_table(table_id: int, title: Optional[str] = None, emoji: Optional[str] = None, archived: Optional[bool] = None):
 		"""
 		Update a table's properties
@@ -161,6 +189,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(table_size)
+	@confirmation_labels(table_label)
 	async def delete_table(table_id: int):
 		"""
 		Delete a table and all its columns and rows
@@ -196,6 +225,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(table_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(table_label)
 	async def create_column(
 		table_id: int,
 		title: str,
@@ -310,6 +340,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Tables resets every usergroup flag left out of the request, with no history.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(column_label)
 	async def update_column(
 		column_id: int,
 		title: Optional[str] = None,
@@ -372,6 +403,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(column_size)
+	@confirmation_labels(column_label)
 	async def delete_column(column_id: int):
 		"""
 		Delete a column from a table. This also removes all data stored in this column for every row.
@@ -417,6 +449,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(table_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(table_label)
 	async def create_row(table_id: int, data: str):
 		"""
 		Create a new row in a table.
@@ -453,6 +486,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The values it overwrites are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(row_label)
 	async def update_row(row_id: int, data: str, view_id: Optional[int] = None):
 		"""
 		Update an existing row's data.
@@ -488,6 +522,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(row_label)
 	async def delete_row(row_id: int):
 		"""
 		Delete a row from a table
