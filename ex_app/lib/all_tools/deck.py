@@ -11,6 +11,7 @@ import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
+from ex_app.lib.all_tools.lib.audience import share_type_radius
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, destructive_if, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
@@ -115,8 +116,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""Who a board is shared with, read off its access control list."""
 		radius = ImpulseRadius.SELF
 		for entry in board.get('acl') or []:
-			# 0 = user, 1 = group, 7 = team (circle)
-			radius = max(radius, ImpulseRadius.INDIVIDUALS if entry.get('type') == 0 else ImpulseRadius.GROUP)
+			# Deck's participant types are share types: 0 user, 1 group, 6 federated user, 7 team
+			radius = max(radius, share_type_radius(entry.get('type')))
 		return radius
 
 	async def board_radius(board_id):
