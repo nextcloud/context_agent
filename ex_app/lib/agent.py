@@ -7,7 +7,7 @@ from time import monotonic
 from typing import Any, cast
 
 import pytz
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, RemoveMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -19,7 +19,7 @@ from ex_app.lib.all_tools.lib.tz import user_timezone_async
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
 from ex_app.lib.all_tools.skills import list_skills_metadata
 from ex_app.lib.context_window import CHARS_PER_TOKEN, MIN_CONTEXT_BUDGET, conversation_budget, render_transcripts, select_context, truncate_text
-from ex_app.lib.graph import CONFIRM_TOOLS_NODE, AgentState, get_graph
+from ex_app.lib.graph import CONFIRM_TOOLS_NODE, AgentState, answer_denied_calls, get_graph
 from ex_app.lib.jsonplus import JsonPlusSerializer
 from ex_app.lib.logger import log
 from ex_app.lib.memorysaver import MemorySaver
@@ -349,18 +349,8 @@ At the end of each message to the user, if you have carried out a task or answer
 	## if the next step is a tool call
 	if state_snapshot.next == (CONFIRM_TOOLS_NODE, ):
 		if task['input']['confirmation'] == 0:
-			if task['input']['input'] != '':
-				rejection_message = f"The user denied the tool call. The user said: '{task['input']['input']}'. Continue assisting and adapt the tool call to follow the user's instructions."
-			else:
-				rejection_message = "The user denied the tool call. Continue assisting but do not use the tool call for now."
 			new_input = {
-				"messages": [
-					ToolMessage(
-						tool_call_id=tool_call["id"],
-						content=rejection_message,
-					)
-					for tool_call in state_snapshot.values['messages'][-1].tool_calls
-				]
+				"messages": answer_denied_calls(state_snapshot.values['messages'][-1].tool_calls, task['input']['input'])
 			}
 		else:
 			new_input = None

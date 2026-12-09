@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: 2024 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import asyncio
+import json
 import traceback
+from collections import Counter
 from typing import Sequence
 
-from langchain_core.messages import ToolMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
+from niquests import ConnectionError as RequestConnectionError, Timeout
 from typing_extensions import TypedDict, Annotated, NotRequired
 
 from ex_app.lib.all_tools.lib.impulse import (
@@ -31,6 +34,21 @@ from ex_app.lib.all_tools.lib.impulse import (
 # app update.
 AUTO_TOOLS_NODE = "safe_tools"
 CONFIRM_TOOLS_NODE = "dangerous_tools"
+# Answer calls that repeat a call which was denied or kept failing, instead of
+# running them or asking the user about them again.
+REPEATED_CALLS_NODE = "repeated_calls"
+# Ends the run once the model insists on a call that was already turned away.
+STOP_REPEATED_CALLS_NODE = "stop_repeated_calls"
+
+# Kept in the additional_kwargs of the ToolMessages the agent writes itself, so the
+# repeat guard can tell from the conversation how a call went.
+OUTCOME_KEY = 'context_agent_outcome'
+OUTCOME_DENIED = 'denied'
+OUTCOME_FAILED = 'failed'
+OUTCOME_BLOCKED = 'blocked'
+
+# A failed call may be repeated once, as the failure may have been a passing one.
+MAX_IDENTICAL_FAILURES = 2
 
 
 class AgentState(TypedDict):
@@ -95,20 +113,146 @@ class CallClassifications:
 		return annotated
 
 
+def is_server_unavailable(error: BaseException) -> bool:
+	"""Whether an error says the server is busy or unreachable, rather than that the call was wrong."""
+	if isinstance(error, (RequestConnectionError, Timeout, ConnectionError, TimeoutError)):
+		return True
+	status = getattr(error, 'status_code', None)
+	if status is None:
+		status = getattr(getattr(error, 'response', None), 'status_code', None)
+	return isinstance(status, int) and (status == 429 or status >= 500)
+
+
 def handle_tool_error(state) -> dict:
 	error = state.get("error")
 	tool_calls = state["messages"][-1].tool_calls
 	lines = traceback.format_exception(error)
 	print("\n".join(lines))
+	if is_server_unavailable(error):
+		hint = ("The server is busy or unavailable, so the same call will most likely fail again right now."
+		        " Do not keep retrying it; tell the user what could not be done.")
+	else:
+		hint = "please fix your mistakes."
 	return {
 		"messages": [
 			ToolMessage(
-				content=f"Error: {repr(error)}\n please fix your mistakes.",
+				content=f"Error: {repr(error)}\n {hint}",
 				tool_call_id=tc["id"],
+				name=tc["name"],
+				status="error",
+				additional_kwargs={OUTCOME_KEY: OUTCOME_FAILED},
 			)
 			for tc in tool_calls
 		]
 	}
+
+
+def answer_denied_calls(tool_calls, user_text: str) -> list[ToolMessage]:
+	"""Answer the calls the user did not confirm.
+
+	Only a plain Cancel marks them as denied. A message typed instead steers the
+	agent, and may well ask for the very same call, e.g. "yes, go ahead".
+	"""
+	if user_text != '':
+		content = (f"The user denied the tool call. The user said: '{user_text}'."
+		           " Continue assisting and adapt the tool call to follow the user's instructions.")
+		additional_kwargs = {}
+	else:
+		content = ("The user denied the tool call. Do not make this call again in this conversation."
+		           " If the task cannot be completed without it, stop and tell the user what you could not do.")
+		additional_kwargs = {OUTCOME_KEY: OUTCOME_DENIED}
+	return [
+		ToolMessage(
+			content=content,
+			tool_call_id=tool_call["id"],
+			name=tool_call["name"],
+			status="error",
+			additional_kwargs=additional_kwargs,
+		)
+		for tool_call in tool_calls
+	]
+
+
+def _call_key(tool_call) -> tuple[str, str]:
+	return tool_call["name"], json.dumps(tool_call.get("args") or {}, sort_keys=True, default=str)
+
+
+def find_repeated_calls(messages: Sequence[BaseMessage]) -> dict[str, str]:
+	"""The pending calls of the last message that repeat a call made since the user
+	last wrote, which was denied, failed :data:`MAX_IDENTICAL_FAILURES` times or was
+	already turned away as a repeat -- by call id, with what happened to it.
+
+	A call repeats another when tool and arguments are the same. A new message from
+	the user starts over, as it may change what the calls are for.
+	"""
+	start = 0
+	for i in range(len(messages) - 1, -1, -1):
+		if isinstance(messages[i], HumanMessage):
+			start = i + 1
+			break
+	keys_by_id = {}
+	outcomes: dict[tuple[str, str], Counter] = {}
+	for message in messages[start:-1]:
+		if isinstance(message, AIMessage):
+			for tool_call in message.tool_calls:
+				keys_by_id[tool_call["id"]] = _call_key(tool_call)
+		elif isinstance(message, ToolMessage):
+			outcome = message.additional_kwargs.get(OUTCOME_KEY)
+			key = keys_by_id.get(message.tool_call_id)
+			if outcome is not None and key is not None:
+				outcomes.setdefault(key, Counter())[outcome] += 1
+
+	repeated = {}
+	for tool_call in getattr(messages[-1], "tool_calls", None) or []:
+		seen = outcomes.get(_call_key(tool_call))
+		if seen is None:
+			continue
+		if seen[OUTCOME_BLOCKED]:
+			repeated[tool_call["id"]] = OUTCOME_BLOCKED
+		elif seen[OUTCOME_DENIED]:
+			repeated[tool_call["id"]] = OUTCOME_DENIED
+		elif seen[OUTCOME_FAILED] >= MAX_IDENTICAL_FAILURES:
+			repeated[tool_call["id"]] = OUTCOME_FAILED
+	return repeated
+
+
+def _answer_repeated_calls(state) -> list[ToolMessage]:
+	"""Answer every pending call, since an unanswered one breaks the next turn.
+	Calls in the same batch that are no repeats are not run either, as they may
+	depend on the ones that are.
+	"""
+	repeated = find_repeated_calls(state["messages"])
+	answers = []
+	for tool_call in state["messages"][-1].tool_calls:
+		outcome = repeated.get(tool_call["id"])
+		if outcome is None:
+			content = "Not run, as it was requested together with a call that was not run either."
+			additional_kwargs = {}
+		else:
+			reason = "was denied by the user" if outcome == OUTCOME_DENIED else "has failed repeatedly"
+			content = (f"Not run: this exact call {reason} earlier in this conversation. Do not make it again;"
+			           " tell the user what could not be done.")
+			additional_kwargs = {OUTCOME_KEY: OUTCOME_BLOCKED}
+		answers.append(ToolMessage(
+			content=content,
+			tool_call_id=tool_call["id"],
+			name=tool_call["name"],
+			status="error",
+			additional_kwargs=additional_kwargs,
+		))
+	return answers
+
+
+def answer_repeated_calls(state) -> dict:
+	return {"messages": _answer_repeated_calls(state)}
+
+
+def stop_repeated_calls(state) -> dict:
+	names = ", ".join(sorted({tool_call["name"] for tool_call in state["messages"][-1].tool_calls}))
+	return {"messages": [
+		*_answer_repeated_calls(state),
+		AIMessage(content=f"I stopped because I kept trying an action that had been denied or had failed: {names}."),
+	]}
 
 def create_tool_node_with_fallback(tools: list) -> dict:
 	return ToolNode(tools).with_fallbacks(
@@ -134,6 +278,8 @@ async def get_graph(
 	workflow.add_node("agent", call_model)
 	workflow.add_node(AUTO_TOOLS_NODE, create_tool_node_with_fallback(tools))
 	workflow.add_node(CONFIRM_TOOLS_NODE, create_tool_node_with_fallback(tools))
+	workflow.add_node(REPEATED_CALLS_NODE, answer_repeated_calls)
+	workflow.add_node(STOP_REPEATED_CALLS_NODE, stop_repeated_calls)
 
 	# Set the entrypoint as `agent`
 	# This means that this node is the first one called
@@ -198,6 +344,12 @@ async def get_graph(
 		# If no tools are invoked, return to the user
 		if next_node == END:
 			return END
+		repeated = find_repeated_calls(state["messages"])
+		if repeated:
+			print(f"Not running repeated calls: {repeated}")
+			if OUTCOME_BLOCKED in repeated.values():
+				return STOP_REPEATED_CALLS_NODE
+			return REPEATED_CALLS_NODE
 		reasons = policy.reasons(await classify_pending_calls(state))
 		if reasons:
 			print(f"Asking the user: {'; '.join(reasons)}")
@@ -205,10 +357,12 @@ async def get_graph(
 		return AUTO_TOOLS_NODE
 
 	workflow.add_conditional_edges(
-		"agent", route_tools, [AUTO_TOOLS_NODE, CONFIRM_TOOLS_NODE, END]
+		"agent", route_tools, [AUTO_TOOLS_NODE, CONFIRM_TOOLS_NODE, REPEATED_CALLS_NODE, STOP_REPEATED_CALLS_NODE, END]
 	)
 	workflow.add_edge(AUTO_TOOLS_NODE, "agent")
 	workflow.add_edge(CONFIRM_TOOLS_NODE, "agent")
+	workflow.add_edge(REPEATED_CALLS_NODE, "agent")
+	workflow.add_edge(STOP_REPEATED_CALLS_NODE, END)
 
 	# Now we can compile and visualize our graph
 	graph = workflow.compile(
