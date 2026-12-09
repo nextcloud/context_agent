@@ -20,6 +20,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	classify_item_count,
 	classify_reversibility,
 	classify_tool_call,
+	describe_tool_call,
 	is_always_allowed,
 	is_always_confirmed,
 )
@@ -58,12 +59,19 @@ class CallClassifications:
 	def __init__(self, policy: ConfirmationPolicy):
 		self._policy = policy
 		self._by_call_id: dict[str, CallClassification] = {}
+		self._labels_by_call_id: dict[str, dict[str, str | list[str]]] = {}
 
 	def record(self, tool_call, classification: CallClassification) -> None:
 		call_id = tool_call.get('id')
 		if call_id is None:
 			return
 		self._by_call_id[call_id] = classification
+
+	def record_labels(self, tool_call, labels: dict[str, str | list[str]] | None) -> None:
+		call_id = tool_call.get('id')
+		if call_id is None or not labels:
+			return
+		self._labels_by_call_id[call_id] = labels
 
 	def annotate(self, tool_calls) -> list[dict]:
 		"""The tool calls as they go out to the user, each carrying how far it
@@ -73,6 +81,12 @@ class CallClassifications:
 		Counting stops once the count limit is reached, so ``item_count`` is a lower
 		bound unless ``item_count_exact`` says otherwise; it is None when nobody can
 		tell.
+
+		A call whose tool names the items it touches carries them as ``labels``, a
+		map from the names in :data:`~ex_app.lib.all_tools.lib.impulse.LABEL_FIELDS`
+		to what the items are called, see
+		:func:`~ex_app.lib.all_tools.lib.impulse.confirmation_labels`; the others
+		have no ``labels`` key at all.
 
 		A call no record was kept for -- a tool name the model made up, which no
 		node can run -- is passed on as it came in rather than guessed at.
@@ -90,6 +104,9 @@ class CallClassifications:
 					classification.item_count is not None
 					and classification.item_count < self._policy.count_limit
 				)
+			labels = self._labels_by_call_id.get(tool_call.get('id'))
+			if labels is not None:
+				call['labels'] = labels
 			annotated.append(call)
 		return annotated
 
@@ -188,6 +205,20 @@ async def get_graph(
 			calls.append(classification)
 		return calls
 
+	async def label_pending_calls(state: AgentState) -> None:
+		"""Record what each pending call is confirmed under.
+
+		Only run once the batch is known to be confirmed: a label may cost a lookup,
+		and a call that runs right away is never shown to anybody.
+		"""
+		tool_calls = state["messages"][-1].tool_calls
+		labels = await asyncio.gather(*(
+			describe_tool_call(tools_by_name.get(tc["name"]), tc.get("args") or {})
+			for tc in tool_calls
+		))
+		for tool_call, call_labels in zip(tool_calls, labels):
+			classifications.record_labels(tool_call, call_labels)
+
 	async def route_tools(state: AgentState):
 		next_node = tools_condition(state)
 		# If no tools are invoked, return to the user
@@ -196,6 +227,7 @@ async def get_graph(
 		reasons = policy.reasons(await classify_pending_calls(state))
 		if reasons:
 			print(f"Asking the user: {'; '.join(reasons)}")
+			await label_pending_calls(state)
 			return CONFIRM_TOOLS_NODE
 		return AUTO_TOOLS_NODE
 
