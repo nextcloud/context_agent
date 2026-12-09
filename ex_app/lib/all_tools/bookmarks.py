@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import asyncio
 import json
 from typing import Optional
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -43,6 +44,43 @@ async def get_tools(nc: AsyncNextcloudApp):
 		for folder in list(current) + list(folders or []):
 			radius = max(radius, await folder_radius(folder))
 		return radius
+
+	async def bookmark_label(bookmark_id):
+		"""Name the bookmark by what Bookmarks holds under this id, not by what the model says it is."""
+		item = (await bookmarks_get(f'/bookmark/{int(bookmark_id)}')).get('item') or {}
+		# Bookmarks leaves the title empty when it could not fetch one from the page.
+		name = item.get('title') or item.get('url')
+		if not name:
+			raise ValueError(f'Could not read bookmark {bookmark_id!r}')
+		return {'bookmark': name}
+
+	async def folder_title(folder_id):
+		item = (await bookmarks_get(f'/folder/{int(folder_id)}')).get('item') or {}
+		if not item.get('title'):
+			raise ValueError(f'Could not read the title of folder {folder_id!r}')
+		return item['title']
+
+	async def folder_label(folder_id=None, parent_folder_id=None):
+		"""Name the folder a new item goes into. The root folder needs no naming."""
+		folder_id = folder_id if folder_id is not None else parent_folder_id
+		if folder_id is None or int(folder_id) < 0:
+			return None
+		return {'folder': await folder_title(folder_id)}
+
+	async def bookmark_update_label(bookmark_id, folders=None):
+		"""Name the bookmark, and the folders it is put in when the call moves it: those are ids too."""
+		if not folders:
+			return await bookmark_label(bookmark_id)
+		# Hooks see the arguments before they are validated, so one folder can come as a bare id.
+		folders = folders if isinstance(folders, list) else [folders]
+		label, *titles = await asyncio.gather(
+			bookmark_label(bookmark_id),
+			*(folder_title(folder) for folder in folders if int(folder) >= 0),
+		)
+		# The root folder has no title; '/' is how the user sees it in Bookmarks.
+		names = (['/'] if any(int(folder) < 0 for folder in folders) else []) + titles
+		return {**label, 'target_folders': names}
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
@@ -89,6 +127,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(folder_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(folder_label)
 	async def create_bookmark(url: str, title: Optional[str] = None, description: Optional[str] = None, tags: Optional[list[str]] = None, folder_id: Optional[int] = None):
 		"""
 		Create a new bookmark
@@ -123,6 +162,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The description, tags and folders it replaces are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(bookmark_update_label)
 	async def update_bookmark(bookmark_id: int, url: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None, tags: Optional[list[str]] = None, folders: Optional[list[int]] = None):
 		"""
 		Update an existing bookmark
@@ -157,6 +197,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(bookmark_label)
 	async def delete_bookmark(bookmark_id: int):
 		"""
 		Delete a bookmark
@@ -187,6 +228,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(folder_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(folder_label)
 	async def create_bookmark_folder(title: str, parent_folder_id: Optional[int] = None):
 		"""
 		Create a new bookmark folder
