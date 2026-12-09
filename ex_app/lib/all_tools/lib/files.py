@@ -17,6 +17,16 @@ from ex_app.lib.all_tools.lib.session import nc_dav_request
 # todo: https://github.com/nextcloud/context_agent/pull/211
 TEXT_LIKE_MIMETYPE_PARTS = ('text/', 'application/json', 'application/xml', 'application/xhtml', '+xml', '+json')
 MAX_FILE_SIZE = 100_000  # 100kB, approx. 25k tokens
+# The types the Assistant app extracts text from, see AssistantService::parseTextFromFile().
+# For other types it returns the raw content, so it is not asked about them.
+PARSEABLE_MIMETYPES = frozenset((
+	'application/pdf',
+	'application/msword',
+	'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+	'application/vnd.oasis.opendocument.text',
+	'text/rtf',
+))
+PARSE_FILE_URL = '/ocs/v2.php/apps/assistant/api/v1/parse-file'
 
 # Match only against the path of the URL. The path must end with the file ID. Thus a
 # `/f/<digits>` part in the middle of a path or in the query string is not a file link.
@@ -228,17 +238,52 @@ async def get_file_node(nc: AsyncNextcloudApp, file_id: int) -> FsNode:
 	return node
 
 
+def is_parseable(mimetype: str) -> bool:
+	"""Whether the Assistant app extracts the text of a file of this type, e.g. `application/pdf`."""
+	return mimetype.split(';')[0].strip().lower() in PARSEABLE_MIMETYPES
+
+
+async def parse_file_text(nc: AsyncNextcloudApp, file_path: str | None = None, file_id: int | None = None) -> str:
+	"""The text of a PDF or office document, extracted by the Assistant app as the current user.
+
+	Unlike a conversion, this creates no file. RuntimeError if the text cannot be extracted.
+	"""
+	params = {'filePath': file_path} if file_path is not None else {'fileId': file_id}
+	try:
+		return (await nc.ocs('POST', PARSE_FILE_URL, json=params))['parsedText']
+	except NextcloudException as e:
+		reason = str(e)
+		# The Assistant app sends the reason, e.g. "File not found.", as the OCS data
+		try:
+			data = e.response.json()['ocs']['data']
+			if isinstance(data, str) and data:
+				reason = data
+		except (AttributeError, KeyError, TypeError, ValueError):  # noqa: S110
+			pass
+		raise RuntimeError(f'Could not extract the text of the file: {reason}') from e
+
+
 async def get_file_contents(nc: AsyncNextcloudApp, fsnode: FsNode) -> str:
 	"""
+	The text of a file; for PDF and office documents the text extracted from them.
+
 	RuntimeError: just return the metadata to the model since the node is one of the following:
 		- a folder
 		- very large in size
 		- non-text mimetype
+		- a document whose text cannot be extracted
 	"""
 	if fsnode.is_dir:
 		raise RuntimeError('Folder found at the given file id, skipping download')
+	if is_parseable(fsnode.info.mimetype):
+		text = await parse_file_text(nc, file_id=fsnode.info.fileid)
+		# The limit is for the text, a PDF is often much larger than its text
+		size = len(text.encode('utf-8'))
+		if size > MAX_FILE_SIZE:
+			raise RuntimeError(f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes')
+		return text
 	if fsnode.info.content_length > MAX_FILE_SIZE:
-		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes')
+		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, the limit is {MAX_FILE_SIZE} bytes')
 	if not any(t in fsnode.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS):
 		raise RuntimeError(f'File id {fsnode.info.fileid} is of content type {fsnode.info.mimetype} so cannot be displayed as text')
 	files_handle = AsyncFilesAPI(nc._session)

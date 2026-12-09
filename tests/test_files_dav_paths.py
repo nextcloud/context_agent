@@ -44,8 +44,21 @@ class _FakeResponse:
 	def __init__(self, status_code=200, text=''):
 		self.status_code = status_code
 		self.text = text
+		self.headers = {}
 
 	def raise_for_status(self):
+		pass
+
+
+class _FakeStreamedResponse(_FakeResponse):
+	encoding = 'UTF-8'
+
+	async def iter_content(self, chunk_size):
+		async def chunks():
+			yield self.text.encode('utf-8')
+		return chunks()
+
+	async def close(self):
 		pass
 
 
@@ -62,6 +75,8 @@ class _FakeDavAdapter:
 		self._nc.sent.append((method, path, destination))
 		if method == 'PROPFIND':
 			return _FakeResponse(207, MOUNT_PROPFIND if 'mount-type' in kwargs.get('data', '') else FILEID_PROPFIND)
+		if kwargs.get('stream'):
+			return _FakeStreamedResponse(200, 'content')
 		return _FakeResponse(201, 'content')
 
 
