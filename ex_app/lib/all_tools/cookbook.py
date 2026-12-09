@@ -6,7 +6,7 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.files import trash_enabled
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -15,6 +15,20 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""A recipe is a folder in the user's files, so it lands in the files trash bin,
 		unless it is switched off."""
 		return Reversibility.RECOVERABLE if await trash_enabled(nc) else Reversibility.IRREVERSIBLE
+
+	async def get_recipe(recipe_id):
+		response = await nc_request(nc, 'GET', f"{nc.app_cfg.endpoint}/index.php/apps/cookbook/api/v1/recipes/{recipe_id}", headers={
+			"Content-Type": "application/json",
+			"OCS-APIREQUEST": "true",
+		})
+		return response.json()
+
+	async def recipe_label(recipe_id):
+		"""Name the recipe by what Cookbook holds under this id, not by what the model says it is."""
+		recipe = await get_recipe(recipe_id)
+		if not isinstance(recipe, dict) or not recipe.get('name'):
+			raise ValueError(f'Could not read the name of recipe {recipe_id!r}')
+		return {'recipe': recipe['name']}
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -62,11 +76,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:param recipe_id: the id of the recipe (obtainable via list_recipes or search_recipes)
 		:return: complete recipe information
 		"""
-		response = await nc_request(nc, 'GET', f"{nc.app_cfg.endpoint}/index.php/apps/cookbook/api/v1/recipes/{recipe_id}", headers={
-			"Content-Type": "application/json",
-			"OCS-APIREQUEST": "true",
-		})
-		return response.json()
+		return await get_recipe(recipe_id)
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -114,6 +124,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(deletion_reversibility)
 	@item_count(1)
+	@confirmation_labels(recipe_label)
 	async def delete_recipe(recipe_id: int):
 		"""
 		Delete a recipe
