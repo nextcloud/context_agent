@@ -6,7 +6,16 @@ from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_id_radius
 from ex_app.lib.all_tools.lib.files import count_share_tree, count_shared_tree
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_labels,
+	destructive,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -23,13 +32,18 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""Everything the share already exposes, folder contents included."""
 		return await count_share_tree(nc, share_id, count_limit)
 
+	async def get_share(share_id):
+		"""The share under this id; some servers answer with it wrapped in a list."""
+		share = await nc.ocs('GET', f'/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}')
+		if isinstance(share, list):
+			share = share[0] if share else {}
+		return share
+
 	async def share_deletion_reversibility(share_id):
 		"""A share with a user, group, team or Talk conversation can be made again just
 		like it was. A link or mail share cannot: a new one gets a new token, and the
 		old link stays dead."""
-		share = await nc.ocs('GET', f'/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}')
-		if isinstance(share, list):
-			share = share[0] if share else {}
+		share = await get_share(share_id)
 		try:
 			share_type = int(share.get('share_type'))
 		except (TypeError, ValueError):
@@ -38,6 +52,17 @@ async def get_tools(nc: AsyncNextcloudApp):
 		if share_type in (0, 1, 7, 10):
 			return Reversibility.REVERSIBLE
 		return Reversibility.IRREVERSIBLE
+
+	async def share_label(share_id):
+		"""Name the share by the file and recipient Nextcloud holds under the id."""
+		share = await get_share(share_id)
+		path = share.get('path') or share.get('file_target')
+		if not path:
+			raise ValueError(f'No share {share_id}')
+		# 3 = public link, which has no recipient to name
+		if str(share.get('share_type')) == '3':
+			return {'public_link': path}
+		return {'file': path, 'shared_with': share.get('share_with_displayname') or share.get('share_with')}
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -102,6 +127,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can edit, delete or reshare right away; lowering them later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(existing_share_count)
+	@confirmation_labels(share_label)
 	async def update_share_permissions(share_id: int, permissions: int):
 		"""
 		Update permissions for an existing share
@@ -118,6 +144,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(share_deletion_reversibility)
 	@item_count(existing_share_count)
+	@confirmation_labels(share_label)
 	async def delete_share(share_id: int):
 		"""
 		Remove/delete a share
