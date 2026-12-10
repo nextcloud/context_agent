@@ -38,6 +38,7 @@ from ex_app.lib.graph import (  # noqa: E402
 	answer_denied_calls,
 	find_repeated_calls,
 	get_graph,
+	model_for_turn,
 	is_server_unavailable,
 )
 from ex_app.lib.jsonplus import JsonPlusSerializer  # noqa: E402
@@ -78,11 +79,20 @@ def _tool_message(call_id, outcome):
 	return ToolMessage(content='...', tool_call_id=call_id, status='error', additional_kwargs={OUTCOME_KEY: outcome})
 
 
+# What the scripted model answers when it gets no tools
+FINAL_ANSWER = 'Die Notiz konnte nicht geschrieben werden.'
+
+
 def _scripted_model(*calls):
-	"""A model that makes the given calls, one per step, and repeats the last one forever."""
+	"""A model that makes the given calls, one per step, and repeats the last one forever --
+	unless it gets no tools, like agent.py's call_model then, and can only answer.
+	"""
 	ids = itertools.count()
 
 	async def call_model(state, config):
+		model, update = model_for_turn(state, 'with tools', lambda: 'without tools')
+		if model == 'without tools':
+			return {'messages': [AIMessage(content=FINAL_ANSWER)], **update}
 		step = next(ids)
 		name, args = calls[min(step, len(calls) - 1)]
 		return {'messages': [AIMessage(content='', tool_calls=[_call(name, args, f'c{step}')])]}
@@ -122,9 +132,9 @@ def test_failed_call_is_repeated_once_then_turned_away_then_stopped():
 	outcomes = [m.additional_kwargs.get(OUTCOME_KEY) for m in tool_messages]
 	assert outcomes == [OUTCOME_FAILED, OUTCOME_FAILED, OUTCOME_BLOCKED, OUTCOME_BLOCKED], outcomes
 	assert 'Do not keep retrying' in tool_messages[0].content, tool_messages[0].content
-	final = snapshot.values['messages'][-1]
-	assert isinstance(final, AIMessage) and not final.tool_calls
-	assert 'write_note' in final.content, final.content
+	assert 'No tools are available' in tool_messages[-1].content, tool_messages[-1].content
+	assert snapshot.values['messages'][-1].content == FINAL_ANSWER
+	assert not snapshot.values.get('tools_withheld')
 
 
 def test_denied_call_is_not_asked_about_again():
@@ -134,9 +144,7 @@ def test_denied_call_is_not_asked_about_again():
 		_deny,
 	))
 	assert snapshot.next == (), snapshot.next
-	final = snapshot.values['messages'][-1]
-	assert isinstance(final, AIMessage) and not final.tool_calls
-	assert 'share_note' in final.content, final.content
+	assert snapshot.values['messages'][-1].content == FINAL_ANSWER
 
 
 def test_denied_call_with_other_arguments_is_asked_about():
@@ -194,6 +202,13 @@ def test_failed_lookup_is_marked_unchecked():
 	annotated = classifications.annotate(snapshot.values['messages'][-1].tool_calls)
 	assert annotated[0]['impulse_radius'] == 'external', annotated
 	assert annotated[0]['unchecked'] == ['impulse_radius'], annotated
+
+
+def test_model_for_turn_withholds_tools_for_one_turn_only():
+	assert model_for_turn({'messages': []}, 'with tools', lambda: 'without tools') == ('with tools', {})
+	model, update = model_for_turn({'messages': [], 'tools_withheld': True}, 'with tools', lambda: 'without tools')
+	assert model == 'without tools'
+	assert update == {'tools_withheld': False}
 
 
 def test_find_repeated_calls_matches_tool_and_arguments():

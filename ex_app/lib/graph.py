@@ -4,7 +4,7 @@ import asyncio
 import json
 import traceback
 from collections import Counter
-from typing import Sequence
+from typing import Any, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
@@ -37,7 +37,8 @@ CONFIRM_TOOLS_NODE = "dangerous_tools"
 # Answer calls that repeat a call which was denied or kept failing, instead of
 # running them or asking the user about them again.
 REPEATED_CALLS_NODE = "repeated_calls"
-# Ends the run once the model insists on a call that was already turned away.
+# Once the model insists on a call that was already turned away, it gets one more
+# turn without tools, so it can only tell the user what could not be done.
 STOP_REPEATED_CALLS_NODE = "stop_repeated_calls"
 
 # Kept in the additional_kwargs of the ToolMessages the agent writes itself, so the
@@ -59,6 +60,8 @@ class AgentState(TypedDict):
 	messages: Annotated[Sequence[BaseMessage], add_messages]
 	# Summary of the earlier turns that no longer fit into the context window, see context_window.py
 	summary: NotRequired[str]
+	# The model's next turn gets no tools, see STOP_REPEATED_CALLS_NODE
+	tools_withheld: NotRequired[bool]
 
 
 class CallClassifications:
@@ -216,7 +219,7 @@ def find_repeated_calls(messages: Sequence[BaseMessage]) -> dict[str, str]:
 	return repeated
 
 
-def _answer_repeated_calls(state) -> list[ToolMessage]:
+def _answer_repeated_calls(state, last_turn: bool = False) -> list[ToolMessage]:
 	"""Answer every pending call, since an unanswered one breaks the next turn.
 	Calls in the same batch that are no repeats are not run either, as they may
 	depend on the ones that are.
@@ -230,8 +233,12 @@ def _answer_repeated_calls(state) -> list[ToolMessage]:
 			additional_kwargs = {}
 		else:
 			reason = "was denied by the user" if outcome == OUTCOME_DENIED else "has failed repeatedly"
-			content = (f"Not run: this exact call {reason} earlier in this conversation. Do not make it again;"
-			           " tell the user what could not be done.")
+			if last_turn:
+				content = (f"Not run: this exact call {reason} earlier in this conversation. No tools are available"
+				           " any more: tell the user what could not be done and why, without naming tools.")
+			else:
+				content = (f"Not run: this exact call {reason} earlier in this conversation. Do not make it again;"
+				           " tell the user what could not be done.")
 			additional_kwargs = {OUTCOME_KEY: OUTCOME_BLOCKED}
 		answers.append(ToolMessage(
 			content=content,
@@ -247,12 +254,19 @@ def answer_repeated_calls(state) -> dict:
 	return {"messages": _answer_repeated_calls(state)}
 
 
+def model_for_turn(state, bound_model, make_unbound_model) -> tuple[Any, dict]:
+	"""The model for the agent's next turn, and the state update that goes with it.
+
+	Without tools, once :func:`stop_repeated_calls` withheld them, and only for that
+	one turn.
+	"""
+	if state.get("tools_withheld"):
+		return make_unbound_model(), {"tools_withheld": False}
+	return bound_model, {}
+
+
 def stop_repeated_calls(state) -> dict:
-	names = ", ".join(sorted({tool_call["name"] for tool_call in state["messages"][-1].tool_calls}))
-	return {"messages": [
-		*_answer_repeated_calls(state),
-		AIMessage(content=f"I stopped because I kept trying an action that had been denied or had failed: {names}."),
-	]}
+	return {"messages": _answer_repeated_calls(state, last_turn=True), "tools_withheld": True}
 
 def create_tool_node_with_fallback(tools: list) -> dict:
 	return ToolNode(tools).with_fallbacks(
@@ -362,7 +376,7 @@ async def get_graph(
 	workflow.add_edge(AUTO_TOOLS_NODE, "agent")
 	workflow.add_edge(CONFIRM_TOOLS_NODE, "agent")
 	workflow.add_edge(REPEATED_CALLS_NODE, "agent")
-	workflow.add_edge(STOP_REPEATED_CALLS_NODE, END)
+	workflow.add_edge(STOP_REPEATED_CALLS_NODE, "agent")
 
 	# Now we can compile and visualize our graph
 	graph = workflow.compile(
