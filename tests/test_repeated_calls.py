@@ -80,7 +80,7 @@ def _tool_message(call_id, outcome):
 
 
 # What the scripted model answers when it gets no tools
-FINAL_ANSWER = 'Die Notiz konnte nicht geschrieben werden.'
+FINAL_ANSWER = 'The note could not be written.'
 
 
 def _scripted_model(*calls):
