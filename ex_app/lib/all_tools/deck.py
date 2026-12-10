@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import asyncio
 import json
+import re
 import time
 from datetime import datetime, timezone
 from email.utils import formatdate
@@ -29,6 +30,8 @@ CARD_BOARD_MISS_INTERVAL = 10
 _card_radii: dict[str, dict] = {}
 # IComment::MAX_MESSAGE_LENGTH on the Nextcloud side.
 COMMENT_MAX_LENGTH = 1000
+# Deck ignores the start date of a card before this version.
+START_DATE_MIN_VERSION = (1, 18)
 
 
 def _forget_stale_card_radii(now: float) -> None:
@@ -228,22 +231,35 @@ async def get_tools(nc: AsyncNextcloudApp):
 		if len(message) > COMMENT_MAX_LENGTH:
 			raise ValueError(f'The comment is {len(message) - COMMENT_MAX_LENGTH} characters too long, including the note about the AI Assistant')
 
-	def parse_due_date(due_date):
-		"""Deck answers a due date it cannot read with a bare HTTP 500, or reads it as some other date."""
+	async def parse_card_date(value, name):
+		"""Deck answers a date it cannot read with a bare HTTP 500, or reads it as some other date.
+
+		Newer Deck versions also refuse a datetime without a UTC offset, so one without
+		is read in the user's timezone, or in UTC when the profile has none.
+		"""
 		try:
-			return datetime.fromisoformat(due_date.strip()).isoformat()
+			parsed = datetime.fromisoformat(value.strip())
 		except ValueError:
 			raise ValueError(
-				f'The due date {due_date!r} is not a valid ISO date; '
+				f'The {name} {value!r} is not a valid ISO date; '
 				"use YYYY-MM-DD, e.g. '2024-12-01', or a full ISO datetime, e.g. '2024-12-01T14:00:00+01:00'"
 			) from None
+		if parsed.tzinfo is None:
+			parsed = (profile_timezone(await user_timezone_async(nc)) or pytz.utc).localize(parsed)
+		return parsed.isoformat()
 
-	async def card_update_overwrites(title=None, description=None, due_date=None):
-		"""The title, description and due date it replaces are not kept anywhere; done can simply be toggled back."""
-		return title is not None or description is not None or due_date is not None
+	async def check_start_date_support():
+		"""Older Deck versions drop a start date without saying so."""
+		version = (await nc.capabilities).get('deck', {}).get('version') or ''
+		if tuple(int(part) for part in re.findall(r'\d+', version)[:2]) < START_DATE_MIN_VERSION:
+			raise ValueError(f'This Deck version ({version or "unknown"}) does not support start dates on cards; Deck 1.18 or newer is needed')
 
-	async def card_update_reversibility(title=None, description=None, due_date=None):
-		if await card_update_overwrites(title, description, due_date):
+	async def card_update_overwrites(title=None, description=None, due_date=None, start_date=None):
+		"""The title, description and dates it replaces are not kept anywhere; done can simply be toggled back."""
+		return any(value is not None for value in (title, description, due_date, start_date))
+
+	async def card_update_reversibility(title=None, description=None, due_date=None, start_date=None):
+		if await card_update_overwrites(title, description, due_date, start_date):
 			return Reversibility.IRREVERSIBLE
 		return Reversibility.REVERSIBLE
 
@@ -335,7 +351,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		List all cards in a Deck board with their metadata.
 		Each card includes its id and stack_id (needed for the other card tools, e.g. update_card, move_card, add_card_comment),
-		title, description, stack, labels, assignees, due date, archived status, done status,
+		title, description, stack, labels, assignees, start date, due date, archived status, done status,
 		and when it was last modified.
 		Use this tool to find cards when the agent only knows a card by name or context, not by id.
 		Archived cards are only listed when archived is true.
@@ -346,7 +362,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			Without a UTC offset it is read in the user's timezone.
 		:param include_description: optional - false to leave out the card descriptions, which can be long
 			(default true)
-		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, due_date,
+		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, start_date, due_date,
 			archived, done, comments_count, last_modified
 		"""
 		tz_name = await user_timezone_async(nc)
@@ -395,6 +411,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 					'stack_title': stack['title'],
 					'labels': labels,
 					'assignees': assignees,
+					'start_date': card.get('startdate'),
 					'due_date': card.get('duedate'),
 					'archived': card.get('archived', False),
 					'done': card.get('done'),
@@ -412,7 +429,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None):
+	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None):
 		"""
 		Create a new card in a list of a kanban board in the Nextcloud Deck app.
 		When using this tool, you need to specify in which board and stack the card should be created.
@@ -421,10 +438,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:param title: The title of the card
 		:param description: Optional description for the card
 		:param due_date: Optional due date in ISO format (YYYY-MM-DD or a full ISO datetime)
+		:param start_date: Optional start date in ISO format (YYYY-MM-DD or a full ISO datetime)
 		:return: the created card with its id
 		"""
 		if due_date:
-			due_date = parse_due_date(due_date)
+			due_date = await parse_card_date(due_date, 'due date')
+		if start_date:
+			await check_start_date_support()
+			start_date = await parse_card_date(start_date, 'start date')
 		description_with_ai_note = f"{description or ''}\n\nCreated by Nextcloud AI Assistant."
 
 		payload = {
@@ -435,6 +456,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}
 		if due_date:
 			payload['duedate'] = due_date
+		if start_date:
+			payload['startdate'] = start_date
 
 		return json.dumps(await deck_request('POST', f'/boards/{board_id}/stacks/{stack_id}/cards', payload))
 
@@ -493,20 +516,25 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive_if(card_update_overwrites)
 	@reversibility(card_update_reversibility)
 	@item_count(1)
-	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, done: Optional[bool] = None):
+	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None, done: Optional[bool] = None):
 		"""
-		Update the title, description, due date or done status of a card. Fields that are left out stay as they are.
+		Update the title, description, start date, due date or done status of a card. Fields that are left out stay as they are.
 		:param board_id: the id of the board (obtainable with list_boards)
 		:param stack_id: the id of the stack the card is currently in (obtainable with list_board_cards)
 		:param card_id: the id of the card (obtainable with list_board_cards)
 		:param title: optional new title of the card
 		:param description: optional new description of the card, replacing the current one
 		:param due_date: optional new due date in ISO format (YYYY-MM-DD or a full ISO datetime); pass an empty string to remove the due date
+		:param start_date: optional new start date in ISO format (YYYY-MM-DD or a full ISO datetime); pass an empty string to remove the start date
 		:param done: optional - true to mark the card as done, false to mark it as not done
 		:return: the updated card
 		"""
 		if due_date:
-			due_date = parse_due_date(due_date)
+			due_date = await parse_card_date(due_date, 'due date')
+		if start_date is not None:
+			await check_start_date_support()
+		if start_date:
+			start_date = await parse_card_date(start_date, 'start date')
 		path = f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}'
 		card = await deck_request('GET', path)
 		# Deck reads the card by its id alone and then files it under the stack in the
@@ -547,6 +575,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'description': new_description,
 			'order': card.get('order') or 0,
 			'duedate': (due_date or None) if due_date is not None else card.get('duedate'),
+			# Deck clears the start date of a card whenever an update leaves it out.
+			'startdate': (start_date or None) if start_date is not None else card.get('startdate'),
 			# Deck clears the done status of a card whenever an update leaves it out.
 			'done': new_done,
 		}

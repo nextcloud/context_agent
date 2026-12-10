@@ -37,6 +37,7 @@ def _card(card_id, last_modified, description='long text'):
 		'labels': [],
 		'assignedUsers': [],
 		'duedate': None,
+		'startdate': None,
 		'archived': False,
 		'done': None,
 		'commentsCount': 0,
@@ -147,6 +148,15 @@ def test_cards_with_null_labels_and_assignees_are_listed():
 	card['assignedUsers'] = None
 	cards = _list(_FakeAsyncNc("Europe/Berlin", [{'id': 3, 'title': 'Old', 'cards': [card]}]), archived=True)
 	assert cards[0]['labels'] == [] and cards[0]['assignees'] == [], cards[0]
+
+
+def test_cards_carry_their_start_and_due_date():
+	card = _card(30, NEWEST)
+	card['startdate'] = '2026-12-01T00:00:00+00:00'
+	card['duedate'] = '2026-12-15T00:00:00+00:00'
+	cards = _list(_FakeAsyncNc("Europe/Berlin", [{'id': 3, 'title': 'Now', 'cards': [card]}]))
+	assert cards[0]['start_date'] == '2026-12-01T00:00:00+00:00', cards[0]
+	assert cards[0]['due_date'] == '2026-12-15T00:00:00+00:00', cards[0]
 
 
 def test_include_description_false_leaves_descriptions_out():
