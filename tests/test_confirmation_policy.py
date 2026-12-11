@@ -25,6 +25,7 @@ from ex_app.lib.all_tools.lib.impulse import (  # noqa: E402
 	classify_reversibility,
 	classify_tool_call,
 	destructive,
+	destructive_if,
 	from_mcp_annotations,
 	impulse,
 	is_always_allowed,
@@ -74,6 +75,15 @@ async def flaky(path: str):
 
 
 @tool
+@impulse(_broken)
+@destructive_if(_broken)
+@reversibility(_broken)
+@item_count(_broken)
+async def throttled(path: str):
+	"""A tool whose every lookup fails, like one on a throttled server."""
+
+
+@tool
 async def undecorated(path: str):
 	"""Like an MCP tool: no markers at all."""
 
@@ -95,6 +105,26 @@ def test_missing_and_failing_hooks_fall_back_to_worst_case():
 	for t in (flaky, undecorated):
 		assert asyncio.run(classify_reversibility(t, {'path': 'x'})) == Reversibility.IRREVERSIBLE
 		assert asyncio.run(classify_item_count(t, {'path': 'x'}, 11)) is None
+
+
+def test_failing_hooks_are_reported_as_unchecked():
+	failed = set()
+	args = {'path': 'x'}
+	assert asyncio.run(classify_tool_call(throttled, args, failed=failed)) == ImpulseRadius.EXTERNAL
+	assert asyncio.run(classify_destructive(throttled, args, failed=failed)) is True
+	assert asyncio.run(classify_reversibility(throttled, args, failed=failed)) == Reversibility.IRREVERSIBLE
+	assert asyncio.run(classify_item_count(throttled, args, 11, failed=failed)) is None
+	assert failed == {'impulse_radius', 'destructive', 'reversibility', 'item_count'}, failed
+
+
+def test_missing_hooks_are_not_reported_as_unchecked():
+	failed = set()
+	args = {'path': 'x'}
+	asyncio.run(classify_tool_call(undecorated, args, failed=failed))
+	asyncio.run(classify_destructive(undecorated, args, failed=failed))
+	asyncio.run(classify_reversibility(undecorated, args, failed=failed))
+	asyncio.run(classify_item_count(undecorated, args, 11, failed=failed))
+	assert failed == set(), failed
 
 
 def test_small_reversible_self_batch_runs():
