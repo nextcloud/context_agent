@@ -26,14 +26,18 @@ ROUTES = {
 		{'id': 'm1', 'singleId': 's1', 'userId': 'alice', 'userType': 1, 'displayName': 'Alice Smith'},
 		{'id': 'm2', 'singleId': 's2', 'userId': 'staff', 'userType': 2, 'displayName': 'Staff'},
 	],
-	'/ocs/v2.php/cloud/users/bob': {'id': 'bob', 'displayname': 'Bob Jones'},
-	'/ocs/v2.php/cloud/users/alice': {'id': 'alice', 'displayname': 'Alice Smith'},
 }
+# who the current user may find in the share dialogs' autocomplete
+DIRECTORY = {'bob': 'Bob Jones', 'alice': 'Alice Smith'}
 
 
 class _FakeNc:
-	async def ocs(self, method, path, **kwargs):
+	async def ocs(self, method, path, params=None, **kwargs):
 		assert method == 'GET', f'a label must not change anything, got {method} {path}'
+		if path == '/ocs/v2.php/core/autocomplete/get':
+			return [{'id': uid, 'label': name} for uid, name in DIRECTORY.items() if params['search'] in uid]
+		# the user API only answers admins about other accounts, so labels must not rely on it
+		assert not path.startswith('/ocs/v2.php/cloud/users'), path
 		# like a server: whatever follows a '?' is the query, not the path
 		path = path.split('?')[0]
 		if path not in ROUTES:
@@ -69,8 +73,8 @@ def test_new_user_is_named_by_display_name_or_id():
 	assert _label('add_member_to_circle', circle_id='c1', member_id='ghost') == {'member': 'ghost', 'team': 'Design'}
 
 
-def test_new_user_id_is_not_read_as_part_of_the_url():
-	# unescaped, the '?' would cut the id short and look up alice instead
+def test_new_user_id_is_matched_exactly():
+	# 'alice?x=1' contains no account id of its own, and must not be named as alice
 	label = _label('add_member_to_circle', circle_id='c1', member_id='alice?x=1', member_type=1)
 	assert label == {'member': 'alice?x=1', 'team': 'Design'}, label
 	assert list(label) == ['member', 'team'], label

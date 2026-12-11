@@ -7,7 +7,6 @@ import time
 from datetime import datetime, timezone
 from email.utils import formatdate
 from typing import Optional
-from urllib.parse import quote
 
 import pytz
 from langchain_core.tools import tool
@@ -27,6 +26,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 )
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
+from ex_app.lib.all_tools.lib.users import display_name
 
 # Resolving a card to its board costs one request per board the user can see, so
 # the map is kept per user and out here, rather than in the get_tools closure that
@@ -297,13 +297,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 	def name_card(board, stack, card):
 		return {'card': card.get('title'), 'stack': stack.get('title'), 'board': board.get('title')}
 
-	async def user_name(user_id):
-		"""The user's display name, or their account id when it cannot be read."""
-		try:
-			user = await nc.ocs('GET', f'/ocs/v2.php/cloud/users/{quote(str(user_id), safe="")}')
-			return user.get('displayname') or str(user_id)
-		except Exception:  # noqa: BLE001 - the account id still names them
-			return str(user_id)
+	async def user_name(user_id, board=None):
+		"""The user's display name, read off the board where they are on it, else looked up."""
+		# Assignees are on the board already, so its owner and access list usually name them.
+		owner = (board or {}).get('owner') or {}
+		if isinstance(owner, dict) and owner.get('uid') == user_id and owner.get('displayname'):
+			return owner['displayname']
+		name = (((user_acl(board, user_id) if board else None) or {}).get('participant') or {}).get('displayname')
+		return name or await display_name(nc, user_id)
 
 	async def card_label(board_id, stack_id, card_id):
 		"""Name the card by what Deck holds under these ids, not by what the model says it is."""
@@ -329,7 +330,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 	async def card_user_label(board_id, stack_id, card_id, user_id):
 		"""Name the card and who is assigned to it or taken off it."""
-		(board, stack, card), name = await asyncio.gather(find_card(board_id, stack_id, card_id), user_name(user_id))
+		board, stack, card = await find_card(board_id, stack_id, card_id)
+		name = await user_name(user_id, board)
 		return {**name_card(board, stack, card), 'user': name}
 
 	async def board_label(board_id):
@@ -353,7 +355,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		board = await find_live_board(board_id)
 		name = ((user_acl(board, user_id) or {}).get('participant') or {}).get('displayname')
 		# Somebody the board is not shared with yet is not on its list to read the name off.
-		return {'board': board.get('title'), 'user': name or await user_name(user_id)}
+		return {'board': board.get('title'), 'user': name or await display_name(nc, user_id)}
 
 	@tool
 	@impulse(ImpulseRadius.SELF)

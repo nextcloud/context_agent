@@ -24,6 +24,7 @@ BOARD = {
 	'id': 5,
 	'title': 'Sprint 12',
 	'labels': [{'id': 4, 'title': 'Urgent'}],
+	'owner': {'uid': 'olivia', 'displayname': 'Olivia Owner'},
 	'acl': [{'id': 3, 'type': 0, 'participant': {'uid': 'bob', 'displayname': 'Bob Builder'}}],
 }
 ROUTES = {
@@ -37,7 +38,9 @@ ROUTES = {
 	# stack 7 lives on board 6, whatever path it is asked for under
 	'/boards/5/stacks/7': {'id': 7, 'title': 'Other board', 'boardId': 6},
 }
-USERS = {'alice': {'id': 'alice', 'displayname': 'Alice Liddell'}}
+# who the current user may find in the share dialogs' autocomplete
+DIRECTORY = {'alice': 'Alice Liddell', 'alice2': 'Alice Other'}
+looked_up = []
 
 
 class _FakeResponse:
@@ -57,12 +60,12 @@ class _FakeAdapter:
 		return _FakeResponse(ROUTES.get(url.removeprefix(API)))
 
 
-async def _fake_ocs(method, path, **kwargs):
+async def _fake_ocs(method, path, params=None, **kwargs):
 	assert method == 'GET', f'a label must not change anything, got {method} {path}'
-	user = USERS.get(path.removeprefix('/ocs/v2.php/cloud/users/'))
-	if user is None:
-		raise ValueError(f'No user at {path}')
-	return user
+	# the user API only answers admins about other accounts, so labels must not rely on it
+	assert path == '/ocs/v2.php/core/autocomplete/get', path
+	looked_up.append(params['search'])
+	return [{'id': uid, 'label': name} for uid, name in DIRECTORY.items() if params['search'] in uid]
 
 
 def _tools():
@@ -106,6 +109,13 @@ def test_assignment_tools_name_the_user():
 		assert label == {**CARD, 'user': 'Alice Liddell'}, (name, label)
 	label = _label('assign_card_to_user', board_id=5, stack_id=1, card_id=10, user_id='carol')
 	assert label == {**CARD, 'user': 'carol'}, label
+
+
+def test_board_members_are_named_by_the_board_itself():
+	looked_up.clear()
+	assert _label('assign_card_to_user', board_id=5, stack_id=1, card_id=10, user_id='bob') == {**CARD, 'user': 'Bob Builder'}
+	assert _label('assign_card_to_user', board_id=5, stack_id=1, card_id=10, user_id='olivia') == {**CARD, 'user': 'Olivia Owner'}
+	assert looked_up == []
 
 
 def test_ids_that_do_not_belong_together_give_no_label():

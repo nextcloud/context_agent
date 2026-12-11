@@ -3,10 +3,8 @@
 import asyncio
 import json
 from typing import Optional
-from urllib.parse import quote
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
-from nc_py_api._exceptions import NextcloudException
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
@@ -19,6 +17,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.users import display_name
 
 # Nextcloud Circles member type constants
 TYPE_USER = 1
@@ -121,14 +120,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		named by the id it is added under.
 		"""
 		_validate_member_id(member_id)
-		member = member_id
-		if member_type == TYPE_USER:
-			try:
-				user = await nc.ocs('GET', f'/ocs/v2.php/cloud/users/{quote(str(member_id), safe="")}')
-				member = user.get('displayname') or member_id
-			except NextcloudException:
-				# Users the current one cannot see are still worth naming by their id.
-				pass
+		member = await display_name(nc, member_id) if member_type == TYPE_USER else member_id
 		return {'member': member, 'team': await circle_name(circle_id)}
 
 	async def removed_member_label(circle_id, member_id):
