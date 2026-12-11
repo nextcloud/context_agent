@@ -135,20 +135,22 @@ async def _list_mails_between(nc, folder_id: int, start: int | None, before: int
 
 
 async def get_tools(nc: AsyncNextcloudApp):
-	def recipient_count(to_emails=None):
-		return len(to_emails or [])
+	def recipient_count(to_emails=None, cc_emails=None, bcc_emails=None):
+		return len(to_emails or []) + len(cc_emails or []) + len(bcc_emails or [])
 
 	@tool
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(recipient_count)
-	async def send_email(subject: str, body: str, account_id: int, from_email: str, to_emails: list[str]):
+	async def send_email(subject: str, body: str, account_id: int, from_email: str, to_emails: list[str], cc_emails: Optional[list[str]] = None, bcc_emails: Optional[list[str]] = None):
 		"""
 		Send an email to a list of email addresses
 		:param subject: The subject of the email
 		:param body: The body of the email
 		:param account_id: The id of the account to send from, obtainable via get_mail_account_list
 		:param to_emails: The email addresses to send the message to
+		:param cc_emails: Optional email addresses to send a copy to (CC)
+		:param bcc_emails: Optional email addresses to send a hidden copy to (BCC)
 		"""
 		i = 0
 		body_with_ai_note = f"{body}\n\n---\n\nThis email was sent by Nextcloud AI Assistant."
@@ -161,6 +163,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 					'body': body_with_ai_note,
 					'isHtml': False,
 					'to': [{'label': '', 'email': email} for email in to_emails],
+					'cc': [{'label': '', 'email': email} for email in cc_emails or []],
+					'bcc': [{'label': '', 'email': email} for email in bcc_emails or []],
 				})
 			except (
 					ConnectionError,
@@ -176,13 +180,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	async def create_email_draft(subject: str, body: str, account_id: int, to_emails: list[str], in_reply_to_message_id: Optional[str] = None):
+	async def create_email_draft(subject: str, body: str, account_id: int, to_emails: list[str], cc_emails: Optional[list[str]] = None, bcc_emails: Optional[list[str]] = None, in_reply_to_message_id: Optional[str] = None):
 		"""
 		Create an email draft in the drafts folder of an account, without sending it. The user can review and send it later.
 		:param subject: The subject of the email
 		:param body: The body of the email
 		:param account_id: The id of the account to create the draft in, obtainable via get_mail_account_list
 		:param to_emails: The email addresses the message should be sent to
+		:param cc_emails: Optional email addresses that should get a copy (CC)
+		:param bcc_emails: Optional email addresses that should get a hidden copy (BCC)
 		:param in_reply_to_message_id: Optional message id (the "messageId" field, as returned by list_mails) of the email this draft replies to
 		:return: the created draft
 		"""
@@ -199,6 +205,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'smimeSign': False,
 			'smimeEncrypt': False,
 			'to': [{'label': email, 'email': email} for email in to_emails],
+			'cc': [{'label': email, 'email': email} for email in cc_emails or []],
+			'bcc': [{'label': email, 'email': email} for email in bcc_emails or []],
 			'inReplyToMessageId': in_reply_to_message_id,
 			'isAiGenerated': True,
 		})
