@@ -163,7 +163,9 @@ _LABEL_ATTR = 'impulse_confirmation_labels'
 
 # The names a confirmation label may go by, shared by every tool so the same
 # thing is always called the same: a client shows them as they are, or translates
-# them, and a name is never renamed once clients rely on it.
+# them, and a name is never renamed once clients rely on it. The Assistant keeps a
+# translated name for each (labelNames in src/components/ChattyLLM/AgencyAction.vue),
+# so a name added here wants one there too; until then it shows untranslated.
 LABEL_FIELDS = frozenset({
 	'board', 'stack', 'card', 'target_stack', 'card_label', 'user',
 	'table', 'column', 'row',
