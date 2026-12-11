@@ -15,6 +15,7 @@ import asyncio
 import inspect
 import os
 import sys
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -22,6 +23,10 @@ try:
 	import pytest
 except ImportError:  # standalone mode, see __main__ block
 	pytest = None
+
+import niquests  # noqa: E402
+import recurring_ical_events  # noqa: E402
+from icalendar import Calendar as ICalendar  # noqa: E402
 
 from ex_app.lib.all_tools import calendar as cal  # noqa: E402
 from ex_app.lib import nc_clients  # noqa: E402
@@ -97,7 +102,7 @@ def _schedule(**kwargs):
 		"timezone": "Europe/Berlin",
 	}
 	args.update(kwargs)
-	_schedule_event_sync()(**args)
+	CAPTURED["result"] = _schedule_event_sync()(**args)
 	return CAPTURED["ics"]
 
 
@@ -139,6 +144,156 @@ def test_invalid_timezone_raises():
 def test_omitted_timezone_falls_back_to_profile():
 	ics = _unfold(_schedule(timezone=None))  # fake profile carries Europe/Berlin
 	assert "DTSTART;VALUE=DATE:20261017" in ics, ics
+
+
+class _FlakyNcImpl(_FakeNcImpl):
+	"""Fails the first OCS call the way a dropped connection does."""
+
+	def __init__(self):
+		self.failed = False
+
+	def ocs(self, method, path):
+		if not self.failed:
+			self.failed = True
+			raise niquests.ConnectionError("connection reset")
+		return super().ocs(method, path)
+
+
+def test_event_survives_a_retried_organizer_lookup():
+	sleep = cal.time.sleep
+	cal.time.sleep = lambda seconds: None
+	try:
+		nc_clients.NextcloudApp = lambda: _FlakyNcImpl()
+		tools = asyncio.run(cal.get_tools(_FlakyNcImpl()))
+		wrapper = {t.name: t for t in tools}["schedule_event"].coroutine
+		schedule_event_sync = inspect.getclosurevars(wrapper).nonlocals["schedule_event_sync"]
+		CAPTURED.clear()
+		schedule_event_sync("Personal", "Retry", "n/a", "2026-10-17", "2026-10-17", timezone="Europe/Berlin")
+	finally:
+		cal.time.sleep = sleep
+		nc_clients.NextcloudApp = lambda: _FakeNcImpl()
+	ics = _unfold(CAPTURED["ics"])
+	assert "SUMMARY:Retry" in ics, ics
+	assert 'ORGANIZER;CN="Payload Test":mailto:payload-test@example.com' in ics, ics
+
+
+def _occurrences(ics, until):
+	"""Start of every occurrence up to until, as a CalDAV client expands the event."""
+	header = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//payload test//EN\r\n"
+	calendar = ICalendar.from_ical(header + ics.rstrip("\r\n") + "\r\nEND:VCALENDAR\r\n")
+	occurrences = recurring_ical_events.of(calendar).between(datetime(2026, 1, 1), until)
+	return sorted(o["DTSTART"].dt for o in occurrences)
+
+
+def _timed(**kwargs):
+	args = {"start_date": "2026-12-17", "end_date": "2026-12-17", "start_time": "10:00 AM", "end_time": "11:00 AM"}
+	args.update(kwargs)
+	return _unfold(_schedule(**args))
+
+
+def test_weekly_rule_repeats_on_the_start_weekday():
+	ics = _timed(recurrence_rule="FREQ=WEEKLY;BYDAY=TH;COUNT=3")
+	assert "RRULE:" in ics, ics
+	starts = _occurrences(ics, datetime(2027, 6, 1))
+	assert [f"{s:%A %Y-%m-%d %H:%M %Z}" for s in starts] == [
+		"Thursday 2026-12-17 10:00 CET",
+		"Thursday 2026-12-24 10:00 CET",
+		"Thursday 2026-12-31 10:00 CET",
+	], starts
+
+
+def test_until_date_includes_that_day_and_is_sent_in_utc():
+	# lower case and the RRULE: prefix are accepted; a bare UNTIL date is turned into the
+	# end of that day in UTC, as RFC 5545 wants it next to a DTSTART with a TZID
+	ics = _timed(recurrence_rule="RRULE:freq=weekly;byday=th;until=20261231")
+	assert "UNTIL=20261231T225959Z" in ics, ics
+	assert len(_occurrences(ics, datetime(2027, 6, 1))) == 3
+
+
+def test_all_day_rule_keeps_until_a_date():
+	rule = "FREQ=WEEKLY;UNTIL=20261231T120000Z"
+	ics = _unfold(_schedule(start_date="2026-12-17", end_date="2026-12-17", recurrence_rule=rule))
+	assert "DTSTART;VALUE=DATE:20261217" in ics, ics
+	assert "RRULE:FREQ=WEEKLY;UNTIL=20261231" in ics.split("\r\n"), ics
+	starts = [f"{s:%Y-%m-%d}" for s in _occurrences(ics, datetime(2027, 6, 1))]
+	assert starts == ["2026-12-17", "2026-12-24", "2026-12-31"], starts
+
+
+def test_start_off_the_rule_is_refused_before_anything_is_created():
+	# the helpdesk case: "next week Thursday" worked out as Friday, 2026-12-18
+	try:
+		_timed(start_date="2026-12-18", end_date="2026-12-18", recurrence_rule="FREQ=WEEKLY;BYDAY=TH")
+	except ValueError as exc:
+		assert "Friday, 2026-12-18" in str(exc) and "Thursday, 2026-12-24" in str(exc), exc
+		assert "ics" not in CAPTURED
+		return
+	raise AssertionError("expected ValueError for a start date the rule does not fall on")
+
+
+def test_bad_rules_are_refused_before_anything_is_created():
+	for rule in (
+		"FREQ=SOMETIMES",
+		"BYDAY=TH",  # no FREQ
+		"every Thursday",
+		"FREQ=HOURLY",
+		"FREQ=WEEKLY;BYDAY=XX",
+		"FREQ=WEEKLY;INTERVAL=0",
+		"FREQ=WEEKLY;BYDAY=3TH",  # a numbered weekday needs FREQ=MONTHLY or YEARLY
+		"FREQ=MONTHLY;BYDAY=-1TH",  # the last Thursday of December 2026 is the 31st, not the 17th
+		"FREQ=WEEKLY;COUNT=3;UNTIL=20270101",
+		"FREQ=WEEKLY;UNTIL=20261201",  # ends before the start
+	):
+		try:
+			_timed(recurrence_rule=rule)
+		except ValueError:
+			assert "ics" not in CAPTURED, rule
+			continue
+		raise AssertionError(f"expected ValueError for {rule!r}")
+
+
+def test_monthly_rule_on_a_numbered_weekday():
+	ics = _timed(recurrence_rule="FREQ=MONTHLY;BYDAY=3TH;COUNT=3")  # 2026-12-17 is the third Thursday
+	starts = [f"{s:%A %Y-%m-%d}" for s in _occurrences(ics, datetime(2027, 6, 1))]
+	assert starts == ["Thursday 2026-12-17", "Thursday 2027-01-21", "Thursday 2027-02-18"], starts
+
+
+def test_empty_rule_means_no_recurrence():
+	assert "RRULE" not in _timed(recurrence_rule=" ")
+
+
+def test_result_names_the_weekday():
+	_timed(attendees=["alice@example.com"])
+	assert CAPTURED["result"] == (
+		'Created the event "Payload test" in the calendar "Personal" on Thursday, 2026-12-17, 10:00 AM to 11:00 AM'
+		' (Europe/Berlin), with the attendees alice@example.com.'
+	), CAPTURED["result"]
+	_schedule()
+	assert CAPTURED["result"] == (
+		'Created the event "Payload test" in the calendar "Personal" on Saturday, 2026-10-17, all day.'
+	), CAPTURED["result"]
+	_schedule(start_date="2026-12-24", end_date="2026-12-26")
+	assert "from Thursday, 2026-12-24 to Saturday, 2026-12-26, all day." in CAPTURED["result"], CAPTURED["result"]
+	_timed(end_date="2026-12-18", end_time="1:30 AM")
+	assert "from Thursday, 2026-12-17, 10:00 AM to Friday, 2026-12-18, 1:30 AM (Europe/Berlin)" in CAPTURED["result"], (
+		CAPTURED["result"]
+	)
+	_timed(recurrence_rule="FREQ=WEEKLY;BYDAY=TH")
+	assert CAPTURED["result"].endswith(", repeating FREQ=WEEKLY;BYDAY=TH."), CAPTURED["result"]
+
+
+def test_tool_passes_the_rule_on_and_returns_what_was_created():
+	nc_clients.NextcloudApp = lambda: _FakeNcImpl()
+	tools = {t.name: t for t in asyncio.run(cal.get_tools(_FakeNcImpl()))}
+	CAPTURED.clear()
+	result = asyncio.run(tools["schedule_event"].coroutine(
+		calendar_name="Personal", title="Sync", description="n/a", start_date="2026-12-17", end_date="2026-12-17",
+		start_time="10:00 AM", end_time="10:30 AM", timezone="Europe/Berlin",
+		recurrence_rule="FREQ=WEEKLY;INTERVAL=2;BYDAY=TH",
+	))
+	assert "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TH" in _unfold(CAPTURED["ics"]), CAPTURED["ics"]
+	assert result.startswith(
+		'Created the event "Sync" in the calendar "Personal" on Thursday, 2026-12-17, 10:00 AM to 10:30 AM'
+	), result
 
 
 if __name__ == "__main__":

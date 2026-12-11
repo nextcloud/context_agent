@@ -4,12 +4,13 @@ import asyncio
 import re
 import time
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 
+from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
 import pytz
-from icalendar import Event as ICalendarEvent, vCalAddress, vText
+from icalendar import Event as ICalendarEvent, vCalAddress, vRecur, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -18,13 +19,109 @@ import vobject
 
 from ex_app.lib.all_tools.lib.audience import principal_radius
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
-from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone
+from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone, weekday_date
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 from ex_app.lib.nc_clients import sync_client
 
 
 EMAIL_ADDRESS = re.compile(r'[^\s@:;,<>"]+@[^\s@:;,<>"]+')
+
+# What the Calendar app offers; an event repeating every hour or minute is a mistake
+EVENT_FREQUENCIES = ('DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY')
+RULE_EXAMPLE = "use e.g. 'FREQ=WEEKLY;BYDAY=TH'"
+
+
+def event_recurrence(rule: str, start: date | datetime, tz) -> vRecur:
+	"""The RRULE of an event starting at start: a date for an all-day event, else a datetime localized to tz.
+
+	Raises ValueError, worded for the model, unless rule is an RFC 5545 RRULE that start
+	fits. RFC 5545 counts the start as the first occurrence even where the rule would not
+	produce it, so a rule for every Thursday starting on a Friday puts the first meeting
+	on a Friday -- what a wrong weekday for start_date would do.
+	"""
+	recur = _parse_recurrence_rule(rule)
+	timed = isinstance(start, datetime)
+	if 'UNTIL' in recur:
+		recur['UNTIL'] = [_recurrence_until(recur['UNTIL'][0], timed, tz)]
+
+	# dateutil catches the combinations the parser lets through. A rule that never occurs
+	# (February 30th) has it look up to the year 9999 for the first occurrence: a couple of
+	# seconds at worst, in the worker thread the tool runs in.
+	first_start = start if timed else datetime(start.year, start.month, start.day)
+	try:
+		first = next(iter(rrulestr(recur.to_ical().decode(), dtstart=first_start)), None)
+	except (ValueError, TypeError) as exc:
+		raise ValueError(f"recurrence_rule {rule!r} is not a valid RRULE ({exc}); {RULE_EXAMPLE}") from None
+	if first is None:
+		raise ValueError(
+			f"recurrence_rule {rule!r} does not fall on any day from the start, {weekday_date(start)}, on;"
+			" check UNTIL and the BY parts"
+		)
+	if first != first_start:
+		raise ValueError(
+			f"The event would start on {weekday_date(start)}, but recurrence_rule {rule!r} first falls on"
+			f" {weekday_date(first)}. The start is the first occurrence, so start_date has to be a day the rule"
+			" falls on; check its weekday."
+		)
+	return recur
+
+
+def _parse_recurrence_rule(rule: str) -> vRecur:
+	"""rule as an RRULE value; ValueError unless RFC 5545 and the Calendar app allow it."""
+	text = rule.strip().strip(';')
+	if text[:6].upper() == 'RRULE:':
+		text = text[6:]
+	try:
+		recur = vRecur.from_ical(text)
+	except ValueError as exc:
+		raise ValueError(f"recurrence_rule {rule!r} is not an RFC 5545 RRULE ({exc}); {RULE_EXAMPLE}") from None
+	frequency = (recur.get('FREQ') or [None])[0]
+	if frequency not in EVENT_FREQUENCIES:
+		raise ValueError(
+			f"recurrence_rule {rule!r} needs FREQ set to one of {', '.join(EVENT_FREQUENCIES)}; {RULE_EXAMPLE}"
+		)
+	if 'COUNT' in recur and 'UNTIL' in recur:
+		raise ValueError(f"recurrence_rule {rule!r} has both COUNT and UNTIL; RFC 5545 allows one of them")
+	if any(interval < 1 for interval in recur.get('INTERVAL', [])):
+		raise ValueError(f"recurrence_rule {rule!r} needs an INTERVAL of 1 or more")
+	# dateutil takes these, but RFC 5545 numbers weekdays (1MO, -1FR) within a month or year only
+	if frequency not in ('MONTHLY', 'YEARLY') and any(day[:-2] for day in recur.get('BYDAY', [])):
+		raise ValueError(f"recurrence_rule {rule!r} numbers a weekday in BYDAY, which needs FREQ=MONTHLY or YEARLY")
+	return recur
+
+
+def _recurrence_until(value: date | datetime, timed: bool, tz) -> date | datetime:
+	"""UNTIL in the form RFC 5545 asks for: in UTC for an event with times, a date for an all-day one."""
+	if not timed:
+		if isinstance(value, datetime):
+			return (value.astimezone(tz) if value.tzinfo is not None else value).date()
+		return value
+	if isinstance(value, datetime):
+		moment = value if value.tzinfo is not None else tz.localize(value)
+	else:
+		# a bare date: the event may still take place on that day
+		moment = tz.localize(datetime(value.year, value.month, value.day, 23, 59, 59))
+	return moment.astimezone(pytz.UTC)
+
+
+def _clock(moment: datetime) -> str:
+	"""3:00 PM, the form schedule_event takes times in, independent of the server's locale"""
+	return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def _when(start: date | datetime, end: date | datetime, tz) -> str:
+	"""When an event takes place, with weekdays, so a wrong day shows in what the model tells the user.
+
+	start and end are the start and end times, or the first and last day of an all-day event.
+	"""
+	if not isinstance(start, datetime):
+		if start == end:
+			return f"on {weekday_date(start)}, all day"
+		return f"from {weekday_date(start)} to {weekday_date(end)}, all day"
+	if start.date() == end.date():
+		return f"on {weekday_date(start)}, {_clock(start)} to {_clock(end)} ({tz.zone})"
+	return f"from {weekday_date(start)}, {_clock(start)} to {weekday_date(end)}, {_clock(end)} ({tz.zone})"
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -97,7 +194,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		return await asyncio.to_thread(list_calendars_sync)
 
-	def schedule_event_sync(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None):
+	def schedule_event_sync(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None, recurrence_rule: Optional[str] = None):
 		# Parse date and times
 		start_date = datetime.strptime(start_date, "%Y-%m-%d")
 		end_date = datetime.strptime(end_date, "%Y-%m-%d")
@@ -115,10 +212,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 			# icalendar keeps the timezone as a TZID on datetime values
 			start_datetime = tz.localize(datetime.combine(start_date, start_time))
 			end_datetime = tz.localize(datetime.combine(end_date, end_time))
+			when = _when(start_datetime, end_datetime, tz)
 		else:
 			# All-day events are DATE values; DTEND is exclusive, so the day after
 			start_datetime = start_date.date()
 			end_datetime = (end_date + timedelta(days=1)).date()
+			when = _when(start_date.date(), end_date.date(), tz)
+
+		# Checked before anything is created, so a rule that does not fit leaves no one-off event behind
+		recurrence = event_recurrence(recurrence_rule, start_datetime, tz) if (recurrence_rule or '').strip() else None
 
 		description_with_ai_note = f"{description}\n\n---\n\nThis event was scheduled by Nextcloud AI Assistant."
 
@@ -127,6 +229,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		e.add('summary', title)
 		e.add('dtstart', start_datetime)
 		e.add('dtend', end_datetime)
+		if recurrence is not None:
+			e.add('rrule', recurrence)
 		e.add('description', description_with_ai_note)
 		if location:
 			e.add('location', location)
@@ -149,7 +253,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 			except (
 					ConnectionError,
 					Timeout
-			) as e:
+			):
+				# no "as e": that would unbind the event e when the except block ends
 				i += 1
 				time.sleep(1)
 				continue
@@ -169,13 +274,20 @@ async def get_tools(nc: AsyncNextcloudApp):
 		calendar = {cal.name: cal for cal in calendars}[calendar_name]
 		calendar.add_event(e.to_ical().decode())
 
+		created = f'Created the event "{title}" in the calendar "{calendar_name}" {when}'
+		if recurrence is not None:
+			created += f", repeating {recurrence.to_ical().decode()}"
+		if attendees:
+			created += f", with the attendees {', '.join(attendees)}"
+		return created + "."
+
 	@tool
 	@impulse(event_radius)
 	@reversibility(event_reversibility)
 	@item_count(event_size)
-	async def schedule_event(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None):
+	async def schedule_event(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None, recurrence_rule: Optional[str] = None):
 		"""
-		Crete a new event or meeting in a calendar. Omit start_time and end_time parameters to create an all-day event.
+		Create a new event or meeting in a calendar. Omit start_time and end_time parameters to create an all-day event.
 		:param calendar_name: The name of the calendar to add the event to
 		:param title: The title of the event
 		:param description: The description of the event
@@ -184,14 +296,21 @@ async def get_tools(nc: AsyncNextcloudApp):
 			same date as start_date. Form: YYYY-MM-DD e.g. '2024-12-01'
 		:param attendees: the list of attendees to add to the event (as email addresses)
 		:param start_time: the start time in the following form: HH:MM AM/PM e.g. '3:00 PM'
-		:param end_time: the start time in the following form: HH:MM AM/PM e.g. '4:00 PM'
+		:param end_time: the end time in the following form: HH:MM AM/PM e.g. '4:00 PM'
 		:param location: The location of the event
 		:param timezone: Timezone (e.g., 'America/New_York'). Defaults to the user's profile timezone. Must be a valid IANA timezone name.
-		:return: bool
+		:param recurrence_rule: For a repeating event, an RRULE as defined by RFC 5545 with FREQ set to
+			DAILY, WEEKLY, MONTHLY or YEARLY, e.g. 'FREQ=WEEKLY;BYDAY=TH' for every Thursday,
+			'FREQ=WEEKLY;INTERVAL=2;BYDAY=TH;COUNT=6' for six meetings every other Thursday, or
+			'FREQ=MONTHLY;BYDAY=1MO;UNTIL=20270630' for the first Monday of each month until the end of June 2027.
+			start_date is the first occurrence, so it has to be a day the rule falls on.
+			Omit for an event that does not repeat.
+		:return: what was created, naming the weekday of each date; tell the user the weekday and the date
 		"""
-		await asyncio.to_thread(schedule_event_sync, calendar_name, title, description, start_date, end_date, attendees, start_time, end_time, location, timezone)
-
-		return True
+		return await asyncio.to_thread(
+			schedule_event_sync, calendar_name, title, description, start_date, end_date, attendees,
+			start_time, end_time, location, timezone, recurrence_rule,
+		)
 
 	def find_free_time_slot_in_calendar_sync(participants: list[str], slot_duration: Optional[float] = None,
 												  start_time: Optional[str] = None, end_time: Optional[str] = None, timezone: Optional[str] = None):

@@ -15,7 +15,7 @@ from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl, persistent_storage
 
 from ex_app.lib.all_tools.context_chat import get_context_chat_providers
-from ex_app.lib.all_tools.lib.tz import user_timezone_async
+from ex_app.lib.all_tools.lib.tz import user_timezone_async, weekday_date
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
 from ex_app.lib.all_tools.skills import list_skills_metadata
 from ex_app.lib.context_window import CHARS_PER_TOKEN, MIN_CONTEXT_BUDGET, conversation_budget, render_transcripts, select_context, truncate_text
@@ -214,13 +214,14 @@ async def react(
 			state: AgentState,
 			config: RunnableConfig,
 	):
+		# with the weekday: the model reads "next Thursday" off this date
 		if user_tz is not None:
-			current_date = datetime.now(user_tz).strftime("%Y-%m-%d")
+			current_date = weekday_date(datetime.now(user_tz))
 			date_suffix = (
 				f" The user's timezone is {tz_name}; use it for the timezone parameter of calendar and task tools."
 			)
 		else:
-			current_date = date.today().strftime("%Y-%m-%d")
+			current_date = weekday_date(date.today())
 			date_suffix = ""
 
 		system_prompt_text = """
@@ -232,6 +233,7 @@ Only use tools if you cannot answer the user without them.
 If you get a link as a tool output, always add the link to your response.
 Do not blindly trust old tool results, the state of the various apps may have changed since the result was generated.
 Before changing or overwriting something that already exists (e.g. a file, a page, a table row, a card), fetch its current content right before writing and base your change on that, not on an earlier tool result, the conversation or the user's description. If the current content differs from what you or the user assumed it to be, do not write; tell the user what changed and ask how to proceed.
+Before you create, change or send something, check that your tools can do all of what the user asked for. If a part cannot be done (for example an option that no tool has a parameter for), tell the user before you call a tool, and ask whether to go ahead with the rest.
 At the end of each message to the user, if you have carried out a task or answered a question, suggest up to three actions for things you can do for the user based on the tools you have available and details of the previous task. For example: If the user wants to know the weather for some location, they might be planning an event, you can suggest to create an event for them, or if they searched for a file, they may want to share it with others, suggest to create a share link for them, if they want a summary of something, you can suggest them to send the summary to somebody.
 """
 		if tool_enabled("duckduckgo_results_json"):
