@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import json
 from asyncio import sleep
 from datetime import datetime
 from html.parser import HTMLParser
@@ -12,6 +13,7 @@ from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.logger import log
 
@@ -133,20 +135,22 @@ async def _list_mails_between(nc, folder_id: int, start: int | None, before: int
 
 
 async def get_tools(nc: AsyncNextcloudApp):
-	def recipient_count(to_emails=None):
-		return len(to_emails or [])
+	def recipient_count(to_emails=None, cc_emails=None, bcc_emails=None):
+		return len(to_emails or []) + len(cc_emails or []) + len(bcc_emails or [])
 
 	@tool
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(recipient_count)
-	async def send_email(subject: str, body: str, account_id: int, from_email: str, to_emails: list[str]):
+	async def send_email(subject: str, body: str, account_id: int, from_email: str, to_emails: list[str], cc_emails: Optional[list[str]] = None, bcc_emails: Optional[list[str]] = None):
 		"""
 		Send an email to a list of email addresses
 		:param subject: The subject of the email
 		:param body: The body of the email
 		:param account_id: The id of the account to send from, obtainable via get_mail_account_list
 		:param to_emails: The email addresses to send the message to
+		:param cc_emails: Optional email addresses to send a copy to (CC)
+		:param bcc_emails: Optional email addresses to send a hidden copy to (BCC)
 		"""
 		i = 0
 		body_with_ai_note = f"{body}\n\n---\n\nThis email was sent by Nextcloud AI Assistant."
@@ -159,6 +163,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 					'body': body_with_ai_note,
 					'isHtml': False,
 					'to': [{'label': '', 'email': email} for email in to_emails],
+					'cc': [{'label': '', 'email': email} for email in cc_emails or []],
+					'bcc': [{'label': '', 'email': email} for email in bcc_emails or []],
 				})
 			except (
 					ConnectionError,
@@ -169,6 +175,43 @@ async def get_tools(nc: AsyncNextcloudApp):
 				await sleep(1)
 				continue
 		raise Exception("Failed to send email")
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@reversibility(Reversibility.REVERSIBLE)
+	@item_count(1)
+	async def create_email_draft(subject: str, body: str, account_id: int, to_emails: list[str], cc_emails: Optional[list[str]] = None, bcc_emails: Optional[list[str]] = None, in_reply_to_message_id: Optional[str] = None):
+		"""
+		Create an email draft in the drafts folder of an account, without sending it. The user can review and send it later.
+		:param subject: The subject of the email
+		:param body: The body of the email
+		:param account_id: The id of the account to create the draft in, obtainable via get_mail_account_list
+		:param to_emails: The email addresses the message should be sent to
+		:param cc_emails: Optional email addresses that should get a copy (CC)
+		:param bcc_emails: Optional email addresses that should get a hidden copy (BCC)
+		:param in_reply_to_message_id: Optional message id (the "messageId" field, as returned by list_mails) of the email this draft replies to
+		:return: the created draft
+		"""
+		response = await nc_request(nc, 'POST', f"{nc.app_cfg.endpoint}/index.php/apps/mail/api/drafts", headers={
+			"Content-Type": "application/json",
+			"OCS-APIREQUEST": "true",
+		}, json={
+			'accountId': account_id,
+			'subject': subject,
+			'bodyPlain': body,
+			'bodyHtml': None,
+			'editorBody': body,
+			'isHtml': False,
+			'smimeSign': False,
+			'smimeEncrypt': False,
+			'to': [{'label': email, 'email': email} for email in to_emails],
+			'cc': [{'label': email, 'email': email} for email in cc_emails or []],
+			'bcc': [{'label': email, 'email': email} for email in bcc_emails or []],
+			'inReplyToMessageId': in_reply_to_message_id,
+			'isAiGenerated': True,
+		})
+		response.raise_for_status()
+		return json.dumps(response.json())
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -255,6 +298,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 	return [
 		send_email,
+		create_email_draft,
 		get_mail_account_list,
 		get_mail_folder_list,
 		list_mails,
