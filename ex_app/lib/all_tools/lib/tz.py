@@ -1,10 +1,23 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
-from datetime import datetime
+from datetime import date, datetime
 
 import pytz
 
 from ex_app.lib.all_tools.lib.decorator import timed_memoize
+
+# Spelled out here rather than with strftime('%A'), which follows the server's locale;
+# the prompts and tool descriptions are English
+WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+
+
+def weekday_date(day: date) -> str:
+	"""A date with its weekday, e.g. 'Friday, 2026-12-11'.
+
+	Language models are unreliable at working out the weekday of a date, so a date
+	that the model reasons from, or that reports what was done, names its weekday.
+	"""
+	return f"{WEEKDAYS[day.weekday()]}, {day:%Y-%m-%d}"
 
 
 def get_timezone(timezone: str | None) -> str:
