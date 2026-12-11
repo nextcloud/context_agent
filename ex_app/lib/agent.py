@@ -15,7 +15,7 @@ from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl, persistent_storage
 
 from ex_app.lib.all_tools.context_chat import get_context_chat_providers
-from ex_app.lib.all_tools.lib.tz import user_timezone_async
+from ex_app.lib.all_tools.lib.tz import user_timezone_async, weekday_date
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
 from ex_app.lib.all_tools.skills import list_skills_metadata
 from ex_app.lib.context_window import CHARS_PER_TOKEN, MIN_CONTEXT_BUDGET, conversation_budget, render_transcripts, select_context, truncate_text
@@ -214,13 +214,14 @@ async def react(
 			state: AgentState,
 			config: RunnableConfig,
 	):
+		# with the weekday: the model reads "next Thursday" off this date
 		if user_tz is not None:
-			current_date = datetime.now(user_tz).strftime("%Y-%m-%d")
+			current_date = weekday_date(datetime.now(user_tz))
 			date_suffix = (
 				f" The user's timezone is {tz_name}; use it for the timezone parameter of calendar and task tools."
 			)
 		else:
-			current_date = date.today().strftime("%Y-%m-%d")
+			current_date = weekday_date(date.today())
 			date_suffix = ""
 
 		system_prompt_text = """
