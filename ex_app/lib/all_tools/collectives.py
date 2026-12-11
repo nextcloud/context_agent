@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import asyncio
 import json
 import re
 from typing import Optional
@@ -7,7 +8,16 @@ from urllib.parse import quote
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_labels,
+	destructive,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 # Nextcloud Circles member types (same values as in circles.py)
@@ -51,14 +61,18 @@ def _strip_ai_disclaimer(markdown: str) -> str:
 
 async def get_tools(nc: AsyncNextcloudApp):
 
-	async def collective_radius(collective_id):
-		"""A collective belongs to a team; if it also carries a public link, it reaches further."""
+	async def get_collective(collective_id):
 		payload = await nc.ocs('GET', '/ocs/v2.php/apps/collectives/api/v1.0/collectives')
 		# The endpoint wraps the list in a 'collectives' key.
 		collectives = payload.get('collectives') if isinstance(payload, dict) else payload
 		collective = next((c for c in collectives or [] if str(c.get('id')) == str(collective_id)), None)
 		if collective is None:
 			raise ValueError(f'No collective with id {collective_id!r}')
+		return collective
+
+	async def collective_radius(collective_id):
+		"""A collective belongs to a team; if it also carries a public link, it reaches further."""
+		collective = await get_collective(collective_id)
 		if collective.get('shareToken'):
 			return ImpulseRadius.EXTERNAL
 		return ImpulseRadius.GROUP
@@ -76,17 +90,27 @@ async def get_tools(nc: AsyncNextcloudApp):
 			pending.extend(children.get(current, []))
 		return count
 
+	async def list_pages(collective_id, trash=False):
+		path = '/pages/trash' if trash else '/pages'
+		payload = await nc.ocs('GET', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}{path}')
+		pages = payload.get('pages') if isinstance(payload, dict) else payload
+		return pages or []
+
+	def _find_page(pages, page_id, kind='page'):
+		page = next((p for p in pages if str(p.get('id')) == str(page_id)), None)
+		# Pages are listed per collective, so a page id from another collective is not
+		# found here rather than named under the wrong collective.
+		if page is None:
+			raise ValueError(f'No {kind} with id {page_id!r}')
+		return page
+
 	async def page_subtree_size(collective_id, page_id, count_limit=None):
 		"""Trashing a page takes its subpages along."""
-		payload = await nc.ocs('GET', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages')
-		pages = payload.get('pages') if isinstance(payload, dict) else payload
-		return _subtree_size(pages or [], page_id, count_limit)
-	
+		return _subtree_size(await list_pages(collective_id), page_id, count_limit)
+
 	async def collective_page_count(collective_id):
 		"""Trashing a collective takes every page in it along."""
-		payload = await nc.ocs('GET', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages')
-		pages = payload.get('pages') if isinstance(payload, dict) else payload
-		return len(pages or [])
+		return len(await list_pages(collective_id))
 
 	async def new_collective_radius(name):
 		"""Who a new collective reaches.
@@ -121,14 +145,37 @@ async def get_tools(nc: AsyncNextcloudApp):
 		folder, listed by its Readme.md, and its subpages are not listed at all. Since
 		they cannot be counted, such a page is an unknown count.
 		"""
-		payload = await nc.ocs('GET', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages/trash')
-		pages = payload.get('pages') if isinstance(payload, dict) else payload
-		page = next((p for p in pages or [] if str(p.get('id')) == str(page_id)), None)
-		if page is None:
-			raise ValueError(f'No trashed page with id {page_id!r}')
+		page = _find_page(await list_pages(collective_id, trash=True), page_id, 'trashed page')
 		if page.get('fileName') == 'Readme.md':
 			return None
 		return 1
+
+	async def collective_and_pages(collective_id, trash=False):
+		return await asyncio.gather(get_collective(collective_id), list_pages(collective_id, trash=trash))
+
+	async def collective_label(collective_id):
+		return {'collective': (await get_collective(collective_id)).get('name')}
+
+	async def page_label(collective_id, page_id):
+		"""Name the page by what Collectives holds under these ids, not by the title the call sets."""
+		collective, pages = await collective_and_pages(collective_id)
+		return {'page': _find_page(pages, page_id).get('title'), 'collective': collective.get('name')}
+
+	async def parent_page_label(collective_id, parent_id):
+		"""A new page has nothing to name yet, so name where it goes."""
+		collective, pages = await collective_and_pages(collective_id)
+		return {'parent_page': _find_page(pages, parent_id).get('title'), 'collective': collective.get('name')}
+
+	async def move_page_label(collective_id, page_id, parent_id):
+		collective, pages = await collective_and_pages(collective_id)
+		page = _find_page(pages, page_id)
+		parent = _find_page(pages, parent_id)
+		return {'page': page.get('title'), 'collective': collective.get('name'), 'target_page': parent.get('title')}
+
+	async def trashed_page_label(collective_id, page_id):
+		"""A trashed page is only listed in the trash."""
+		collective, pages = await collective_and_pages(collective_id, trash=True)
+		return {'page': _find_page(pages, page_id, 'trashed page').get('title'), 'collective': collective.get('name')}
 
 	async def _page_webdav_url(user_id: str, page: dict) -> str:
 		# A page's markdown file lives at:
@@ -179,6 +226,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# It stays in the Collectives trash until someone restores or deletes it there.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(collective_page_count)
+	@confirmation_labels(collective_label)
 	async def trash_collective(collective_id: int):
 		"""
 		Move a Collective to the Collectives trash. Only admins of the collective's team can do this.
@@ -263,6 +311,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(parent_page_label)
 	async def create_page(collective_id: int, parent_id: int, title: str):
 		"""
 		Create a new page in a Collective as a child of an existing page.
@@ -282,6 +331,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
+	@confirmation_labels(page_label)
 	async def update_page_content(collective_id: int, page_id: int, content: str):
 		"""
 		Overwrite the Markdown content of a Collectives page.
@@ -314,6 +364,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The title it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(page_label)
 	async def rename_page(collective_id: int, page_id: int, title: str):
 		"""
 		Change the title of a Collectives page. Also renames the underlying .md file on disk.
@@ -330,6 +381,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(move_page_label)
 	async def move_page(collective_id: int, page_id: int, parent_id: int):
 		"""
 		Move a page under a different parent within the same collective.
@@ -348,6 +400,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The emoji it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(page_label)
 	async def set_page_emoji(collective_id: int, page_id: int, emoji: str):
 		"""
 		Set or clear the emoji icon for a Collectives page.
@@ -366,6 +419,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(page_subtree_size)
+	@confirmation_labels(page_label)
 	async def trash_page(collective_id: int, page_id: int):
 		"""
 		Soft-delete a page by moving it to the collective's page trash.
@@ -382,6 +436,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(trashed_subtree_size)
+	@confirmation_labels(trashed_page_label)
 	async def restore_page(collective_id: int, page_id: int):
 		"""
 		Restore a previously trashed page back to the collective.
@@ -396,6 +451,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(trashed_subtree_size)
+	@confirmation_labels(trashed_page_label)
 	async def delete_page_permanently(collective_id: int, page_id: int):
 		"""
 		Permanently delete a page that is already in the trash. This cannot be undone.

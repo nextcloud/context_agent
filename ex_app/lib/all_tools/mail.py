@@ -11,7 +11,15 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl
 
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_labels,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.logger import log
 
@@ -136,10 +144,25 @@ async def get_tools(nc: AsyncNextcloudApp):
 	def recipient_count(to_emails=None):
 		return len(to_emails or [])
 
+	async def mail_label(account_id, from_email=None, to_emails=None):
+		"""Name the sender as Mail knows the account: from_email is only the model's word for it."""
+		accounts = await nc.ocs('GET', '/ocs/v2.php/apps/mail/account/list')
+		account = next((a for a in accounts or [] if a.get('id') == int(account_id)), None)
+		if account is None:
+			raise ValueError(f'No mail account with id {account_id!r}')
+		addresses = [account.get('email')] + [alias.get('email') for alias in account.get('aliases') or []]
+		sender = from_email if from_email in addresses else account.get('email')
+		if isinstance(to_emails, str):
+			# Hooks see the arguments before they are validated, so one address can come as a bare string.
+			to_emails = [to_emails]
+		# The recipients are who the mail goes to, not a description of it.
+		return {'sender': sender, 'recipients': list(to_emails or [])}
+
 	@tool
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(recipient_count)
+	@confirmation_labels(mail_label)
 	async def send_email(subject: str, body: str, account_id: int, from_email: str, to_emails: list[str]):
 		"""
 		Send an email to a list of email addresses

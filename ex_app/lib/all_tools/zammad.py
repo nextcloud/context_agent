@@ -17,7 +17,15 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp, NextcloudException
 
 from ex_app.lib.all_tools.context_chat import CONTEXT_CHAT_SEARCH_TASK_TYPE
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_labels,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 from ex_app.lib.all_tools.lib.task_processing import run_task
 
 API = '/ocs/v2.php/apps/integration_zammad/api/v1'
@@ -216,6 +224,13 @@ async def add_note(nc: AsyncNextcloudApp, ticket: str, ticket_number: str, text:
 
 async def get_tools(nc: AsyncNextcloudApp):
 
+	async def ticket_labels(ticket):
+		"""Name the ticket by what Zammad holds under it, so the number the call checks is not all the user sees."""
+		current = await _ocs(nc, 'GET', '/ticket', params={'ticket': str(ticket), 'limit': 1})
+		if 'error' in current:
+			raise ValueError(current.get('message') or current['error'])
+		return {'ticket': current.get('title'), 'ticket_number': current.get('number')}
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
@@ -290,20 +305,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.GROUP)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	async def add_zammad_internal_note(ticket_title: str, ticket_number: str, ticket: str, text: str, force: bool = False):
+	@confirmation_labels(ticket_labels)
+	async def add_zammad_internal_note(ticket_number: str, ticket: str, text: str, force: bool = False):
 		"""
 		Add an internal note to a Zammad ticket. Internal notes are seen by all agents who can see the ticket, never by the customer.
 		The note is written with the user's own Zammad account, as the user. Zammad decides whether the user may add notes to the ticket.
-		Give the ticket's title and number exactly as get_zammad_ticket or list_zammad_tickets returned them, so the user sees
-		which ticket the note is for when confirming. The server checks the number, not the title: a note whose number does not
-		belong to the ticket is refused.
+		Give the ticket's number exactly as get_zammad_ticket or list_zammad_tickets returned it: the server checks it, and a
+		note whose number does not belong to the ticket is refused.
 		Write the note as plain text. No Markdown, no HTML. Use short paragraphs and lines starting with "- " for lists.
 		Do not add a signature or footer: every note ends with "---" and "Nextcloud Assistant for <user's name>" by itself.
 		A note cannot be edited afterwards, so only add it once it is final.
 		If the ticket already has an Assistant note newer than the customer's last message, the note is refused (already_noted).
 		Set force to true only when the user explicitly asks for another note on that ticket.
 
-		:param ticket_title: the title of the ticket, shown to the user when confirming; not checked
 		:param ticket_number: the ticket number (the number field, e.g. 31042), checked against the ticket
 		:param ticket: a Zammad ticket link or the numeric ticket ID (the id field)
 		:param text: the note as plain text, without a footer

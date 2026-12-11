@@ -1,14 +1,36 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import asyncio
+
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from typing import Optional
 
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, impulse, item_count, read_only, reversibility
 
 
 async def get_tools(nc: AsyncNextcloudApp):
+	async def work_package_label(project_id, assignee_id=None):
+		"""Name the project, and the assignee if any, by what OpenProject holds under the ids."""
+		if not assignee_id:
+			project_name = await get_project_name(project_id)
+			return {'project': project_name} if project_name is not None else None
+		project_name, assignee_name = await asyncio.gather(get_project_name(project_id), get_assignee_name(project_id, assignee_id))
+		if project_name is None or assignee_name is None:
+			return None
+		return {'project': project_name, 'assignee': assignee_name}
+
+	async def get_project_name(project_id):
+		projects = await nc.ocs('GET', '/ocs/v2.php/apps/integration_openproject/api/v1/projects')
+		# keyed by project id, which JSON turns into an object
+		projects = projects.values() if isinstance(projects, dict) else projects
+		return next((project['name'] for project in projects if project['id'] == int(project_id)), None)
+
+	async def get_assignee_name(project_id, assignee_id):
+		assignees = await nc.ocs('GET', f'/ocs/v2.php/apps/integration_openproject/api/v1/projects/{project_id}/available-assignees')
+		return next((assignee['name'] for assignee in assignees if assignee['id'] == int(assignee_id)), None)
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
@@ -36,6 +58,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.GROUP)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(work_package_label)
 	async def create_work_package(project_id: int, title: str, description: Optional[str], assignee_id: Optional[int]):
 		"""
 		Create a new work package in a given project in OpenProject

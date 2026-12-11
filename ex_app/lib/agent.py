@@ -437,8 +437,9 @@ At the end of each message to the user, if you have carried out a task or answer
 	actions = ''
 	if state_snapshot.next == (CONFIRM_TOOLS_NODE, ):
 		# Each call carries the impulse radius it reaches, whether it destroys
-		# something, whether it can be taken back and how many items it touches, so
-		# a consumer can word its confirmation dialog per action.
+		# something, whether it can be taken back, how many items it touches and,
+		# when its tool names it, which item -- so a consumer can word its
+		# confirmation dialog per action.
 		actions = json.dumps(classifications.annotate(last_message.tool_calls))
 
 	result = {

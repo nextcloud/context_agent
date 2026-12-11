@@ -5,14 +5,17 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, destructive, impulse, item_count, read_only, reversibility
 
 
 async def get_tools(nc: AsyncNextcloudApp):
 
+	async def get_form(form_id):
+		return await nc.ocs('GET', f'/ocs/v2.php/apps/forms/api/v3/forms/{form_id}')
+
 	async def form_radius(form_id):
 		"""Who can already fill this form in, read off its shares and access settings."""
-		form = await nc.ocs('GET', f'/ocs/v2.php/apps/forms/api/v3/forms/{form_id}')
+		form = await get_form(form_id)
 		if not isinstance(form, dict) or 'shares' not in form:
 			raise ValueError(f'Could not read the shares of form {form_id!r}')
 		radius = ImpulseRadius.SELF
@@ -22,6 +25,13 @@ async def get_tools(nc: AsyncNextcloudApp):
 		for share in form['shares'] or []:
 			radius = max(radius, share_type_radius(share.get('shareType')))
 		return radius
+
+	async def form_label(form_id):
+		"""Name the form by what Forms holds under this id, not by what the model says it is."""
+		form = await get_form(form_id)
+		if not isinstance(form, dict) or not form.get('title'):
+			raise ValueError(f'Could not read the title of form {form_id!r}')
+		return {'form': form['title']}
 
 	async def form_settings_reversibility(expires=None):
 		"""The expiry date it replaces is not kept anywhere; the other settings are toggles."""
@@ -54,7 +64,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:param form_id: the id of the form (obtainable via list_forms)
 		:return: complete form structure with all questions and settings
 		"""
-		return await nc.ocs('GET', f'/ocs/v2.php/apps/forms/api/v3/forms/{form_id}')
+		return await get_form(form_id)
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -84,6 +94,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(form_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(form_label)
 	async def add_question_to_form(form_id: int, question_text: str, question_type: str, is_required: bool = False, options: Optional[list[str]] = None):
 		"""
 		Add a question to an existing form
@@ -131,6 +142,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(form_size)
+	@confirmation_labels(form_label)
 	async def delete_form(form_id: int):
 		"""
 		Delete a form
@@ -143,6 +155,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(form_radius)
 	@reversibility(form_settings_reversibility)
 	@item_count(1)
+	@confirmation_labels(form_label)
 	async def update_form_settings(form_id: int, is_anonymous: Optional[bool] = None, submit_multiple: Optional[bool] = None, show_expiration: Optional[bool] = None, expires: Optional[int] = None):
 		"""
 		Update form settings
