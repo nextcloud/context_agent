@@ -23,6 +23,8 @@ try:
 except ImportError:  # standalone mode, see __main__ block
 	pytest = None
 
+import niquests  # noqa: E402
+
 from ex_app.lib.all_tools import calendar as cal  # noqa: E402
 from ex_app.lib import nc_clients  # noqa: E402
 
@@ -139,6 +141,37 @@ def test_invalid_timezone_raises():
 def test_omitted_timezone_falls_back_to_profile():
 	ics = _unfold(_schedule(timezone=None))  # fake profile carries Europe/Berlin
 	assert "DTSTART;VALUE=DATE:20261017" in ics, ics
+
+
+class _FlakyNcImpl(_FakeNcImpl):
+	"""Fails the first OCS call the way a dropped connection does."""
+
+	def __init__(self):
+		self.failed = False
+
+	def ocs(self, method, path):
+		if not self.failed:
+			self.failed = True
+			raise niquests.ConnectionError("connection reset")
+		return super().ocs(method, path)
+
+
+def test_event_survives_a_retried_organizer_lookup():
+	sleep = cal.time.sleep
+	cal.time.sleep = lambda seconds: None
+	try:
+		nc_clients.NextcloudApp = lambda: _FlakyNcImpl()
+		tools = asyncio.run(cal.get_tools(_FlakyNcImpl()))
+		wrapper = {t.name: t for t in tools}["schedule_event"].coroutine
+		schedule_event_sync = inspect.getclosurevars(wrapper).nonlocals["schedule_event_sync"]
+		CAPTURED.clear()
+		schedule_event_sync("Personal", "Retry", "n/a", "2026-10-17", "2026-10-17", timezone="Europe/Berlin")
+	finally:
+		cal.time.sleep = sleep
+		nc_clients.NextcloudApp = lambda: _FakeNcImpl()
+	ics = _unfold(CAPTURED["ics"])
+	assert "SUMMARY:Retry" in ics, ics
+	assert 'ORGANIZER;CN="Payload Test":mailto:payload-test@example.com' in ics, ics
 
 
 if __name__ == "__main__":
