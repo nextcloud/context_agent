@@ -149,7 +149,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 			except (
 					ConnectionError,
 					Timeout
-			) as e:
+			):
+				# no "as e": that would unbind the event e when the except block ends
 				i += 1
 				time.sleep(1)
 				continue
