@@ -562,6 +562,11 @@ def confirmation_labels(hook=None, *, highlight=()):
 
 		@confirmation_labels(highlight=('title',))
 		async def create_board(title: str): ...
+
+	The Assistant translates the names of highlighted arguments (highlightNames in
+	src/components/ChattyLLM/AgencyAction.vue), so renaming a highlighted
+	parameter, or highlighting a new name, wants a change there too; until then
+	the name shows untranslated.
 	"""
 	highlight = tuple(highlight)
 
