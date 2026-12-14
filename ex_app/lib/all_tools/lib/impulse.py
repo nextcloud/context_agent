@@ -160,6 +160,7 @@ _ALWAYS_ALLOW_ATTR = 'impulse_always_allow'
 # it can be read without calling anything: see static_classification().
 _STATIC_RADIUS_ATTR = 'impulse_static_radius'
 _LABEL_ATTR = 'impulse_confirmation_labels'
+_HIGHLIGHT_ATTR = 'impulse_confirmation_highlight'
 
 # The names a confirmation label may go by, shared by every tool so the same
 # thing is always called the same: a client shows them as they are, or translates
@@ -517,7 +518,7 @@ def is_always_confirmed(tool) -> bool:
 	return bool(getattr(tool_action, _ALWAYS_CONFIRM_ATTR, False))
 
 
-def confirmation_labels(hook):
+def confirmation_labels(hook=None, *, highlight=()):
 	"""Attach what the user is shown of the items a call they confirm touches.
 
 	Without it the confirmation dialog falls back to the tool name and the first
@@ -549,12 +550,40 @@ def confirmation_labels(hook):
 	without labels, so the dialog shows it as before -- unlike the classification
 	hooks, a missing label hides nothing worth asking. A name not in
 	:data:`LABEL_FIELDS` is left out, and the others are kept.
+
+	``highlight`` names the arguments that are what the call sends or sets -- the
+	subject and body of a mail, the new title of a card -- so the user reads them
+	next to the labels rather than among the ids. They are shown as the call has
+	them, so unlike the labels they need no lookup, and a tool with nothing to look
+	up can highlight alone::
+
+		@confirmation_labels(_mail_labels, highlight=('subject', 'body'))
+		async def send_email(subject: str, body: str, account_id: int): ...
+
+		@confirmation_labels(highlight=('title',))
+		async def create_board(title: str): ...
 	"""
+	highlight = tuple(highlight)
+
 	def decorator(tool_func):
+		parameters = inspect.signature(tool_func).parameters
+		unknown = [name for name in highlight if name not in parameters]
+		if unknown:
+			# A misspelled name would quietly highlight nothing.
+			raise ValueError(f'{tool_func.__name__} has no parameters {unknown} to highlight')
 		setattr(tool_func, _LABEL_ATTR, hook)
+		setattr(tool_func, _HIGHLIGHT_ATTR, highlight)
 		return tool_func
 
 	return decorator
+
+
+def highlighted_arguments(tool, tool_args: dict) -> list[str]:
+	"""The arguments of this call its tool highlights, in the tool's order, left
+	out when the call does not set them."""
+	tool_action = _tool_action(tool)
+	highlight = getattr(tool_action, _HIGHLIGHT_ATTR, ()) if tool_action is not None else ()
+	return [name for name in highlight if (tool_args or {}).get(name) not in (None, '', [])]
 
 
 async def describe_tool_call(tool, tool_args: dict) -> dict[str, str | list[str]] | None:

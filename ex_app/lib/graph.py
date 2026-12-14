@@ -21,6 +21,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	classify_reversibility,
 	classify_tool_call,
 	describe_tool_call,
+	highlighted_arguments,
 	is_always_allowed,
 	is_always_confirmed,
 )
@@ -60,6 +61,7 @@ class CallClassifications:
 		self._policy = policy
 		self._by_call_id: dict[str, CallClassification] = {}
 		self._labels_by_call_id: dict[str, dict[str, str | list[str]]] = {}
+		self._highlighted_by_call_id: dict[str, list[str]] = {}
 
 	def record(self, tool_call, classification: CallClassification) -> None:
 		call_id = tool_call.get('id')
@@ -67,11 +69,14 @@ class CallClassifications:
 			return
 		self._by_call_id[call_id] = classification
 
-	def record_labels(self, tool_call, labels: dict[str, str | list[str]] | None) -> None:
+	def record_labels(self, tool_call, labels: dict[str, str | list[str]] | None, highlighted: list[str] = ()) -> None:
 		call_id = tool_call.get('id')
-		if call_id is None or not labels:
+		if call_id is None:
 			return
-		self._labels_by_call_id[call_id] = labels
+		if labels:
+			self._labels_by_call_id[call_id] = labels
+		if highlighted:
+			self._highlighted_by_call_id[call_id] = list(highlighted)
 
 	def annotate(self, tool_calls) -> list[dict]:
 		"""The tool calls as they go out to the user, each carrying how far it
@@ -86,7 +91,9 @@ class CallClassifications:
 		map from the names in :data:`~ex_app.lib.all_tools.lib.impulse.LABEL_FIELDS`
 		to what the items are called, see
 		:func:`~ex_app.lib.all_tools.lib.impulse.confirmation_labels`; the others
-		have no ``labels`` key at all.
+		have no ``labels`` key at all. The arguments its tool highlights, the ones
+		that are what the call sends or sets, are listed by name in ``highlighted``,
+		also left out when there are none.
 
 		A call no record was kept for -- a tool name the model made up, which no
 		node can run -- is passed on as it came in rather than guessed at.
@@ -107,6 +114,9 @@ class CallClassifications:
 			labels = self._labels_by_call_id.get(tool_call.get('id'))
 			if labels is not None:
 				call['labels'] = labels
+			highlighted = self._highlighted_by_call_id.get(tool_call.get('id'))
+			if highlighted:
+				call['highlighted'] = highlighted
 			annotated.append(call)
 		return annotated
 
@@ -217,7 +227,8 @@ async def get_graph(
 			for tc in tool_calls
 		))
 		for tool_call, call_labels in zip(tool_calls, labels):
-			classifications.record_labels(tool_call, call_labels)
+			highlighted = highlighted_arguments(tools_by_name.get(tool_call["name"]), tool_call.get("args") or {})
+			classifications.record_labels(tool_call, call_labels, highlighted)
 
 	async def route_tools(state: AgentState):
 		next_node = tools_condition(state)

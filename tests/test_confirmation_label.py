@@ -22,6 +22,7 @@ from ex_app.lib.all_tools.lib.impulse import (  # noqa: E402
 	Reversibility,
 	confirmation_labels,
 	describe_tool_call,
+	highlighted_arguments,
 	impulse,
 	item_count,
 	read_only,
@@ -43,7 +44,7 @@ async def _card_labels(card_id):
 @impulse(ImpulseRadius.GROUP)
 @reversibility(Reversibility.IRREVERSIBLE)
 @item_count(1)
-@confirmation_labels(_card_labels)
+@confirmation_labels(_card_labels, highlight=('text',))
 async def add_note(card_id: int, text: str):
 	"""Add a note to a card."""
 	return 'added'
@@ -196,6 +197,37 @@ def _run_turn(tool_calls):
 	return asyncio.run(run())
 
 
+def test_highlight_names_what_the_call_sets():
+	assert highlighted_arguments(add_note, {'card_id': 7, 'text': 'Call the fire brigade'}) == ['text']
+	# an argument the call leaves out or empty has nothing to show
+	assert highlighted_arguments(add_note, {'card_id': 7}) == []
+	assert highlighted_arguments(add_note, {'card_id': 7, 'text': ''}) == []
+	assert highlighted_arguments(send_mail, {'to': 'a@b.c', 'body': 'hi'}) == []
+
+
+def test_highlight_works_without_labels():
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@confirmation_labels(highlight=('title', 'body'))
+	async def create_note(body: str, title: str):
+		"""A tool with nothing to look up."""
+
+	# the tool's order, not the call's
+	assert highlighted_arguments(create_note, {'body': 'b', 'title': 't'}) == ['title', 'body']
+	assert asyncio.run(describe_tool_call(create_note, {'title': 't'})) is None
+
+
+def test_highlighting_a_parameter_the_tool_lacks_fails_at_once():
+	try:
+		@confirmation_labels(highlight=('subjct',))
+		async def misspelled(subject: str):
+			"""A tool with a typo in its highlight."""
+	except ValueError as e:
+		assert 'subjct' in str(e)
+	else:
+		raise AssertionError('a misspelled highlight was accepted')
+
+
 def test_confirmed_calls_carry_their_labels():
 	looked_up.clear()
 	next_node, actions = _run_turn([
@@ -204,8 +236,9 @@ def test_confirmed_calls_carry_their_labels():
 	])
 	assert next_node == (CONFIRM_TOOLS_NODE,)
 	assert actions[0]['labels'] == {'card': 'Printer on fire', 'board': 'Support'}
+	assert actions[0]['highlighted'] == ['text']
 	assert actions[0]['impulse_radius'] == 'group'
-	assert 'labels' not in actions[1]
+	assert 'labels' not in actions[1] and 'highlighted' not in actions[1]
 	assert looked_up == [7]
 
 
