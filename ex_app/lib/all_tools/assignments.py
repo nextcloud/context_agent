@@ -37,9 +37,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 	async def scheduled_task_label(id):
 		"""Name the Scheduled Task by the title the assistant holds for this id."""
-		# The assistant keeps the title on the task's chat session, not on the task itself,
-		# and answers for sessions in plain JSON rather than OCS.
-		sessions = await nc.ocs('GET', '/ocs/v2.php/apps/assistant/chat/sessions', params={'isAssignment': 'true'}, response_type='json')
+		sessions = await get_assignment_sessions()
 		title = next((session.get('title') for session in sessions if session.get('assignment_id') == int(id)), None)
 		# A session without a title names nothing, so the task is shown as it was before.
 		return {'scheduled_task': title} if title else None
