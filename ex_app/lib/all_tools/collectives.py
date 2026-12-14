@@ -11,7 +11,7 @@ from nc_py_api import AsyncNextcloudApp
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
@@ -226,7 +226,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# It stays in the Collectives trash until someone restores or deletes it there.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(collective_page_count)
-	@confirmation_labels(collective_label)
+	@confirmation_display(labels=collective_label)
 	async def trash_collective(collective_id: int):
 		"""
 		Move a Collective to the Collectives trash. Only admins of the collective's team can do this.
@@ -311,7 +311,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(parent_page_label, highlight=('title',))
+	@confirmation_display(labels=parent_page_label, highlight=('title',))
 	async def create_page(collective_id: int, parent_id: int, title: str):
 		"""
 		Create a new page in a Collective as a child of an existing page.
@@ -331,7 +331,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
-	@confirmation_labels(page_label)
+	@confirmation_display(labels=page_label)
 	async def update_page_content(collective_id: int, page_id: int, content: str):
 		"""
 		Overwrite the Markdown content of a Collectives page.
@@ -364,7 +364,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The title it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(page_label, highlight=('title',))
+	@confirmation_display(labels=page_label, highlight=('title',))
 	async def rename_page(collective_id: int, page_id: int, title: str):
 		"""
 		Change the title of a Collectives page. Also renames the underlying .md file on disk.
@@ -381,7 +381,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(move_page_label)
+	@confirmation_display(labels=move_page_label)
 	async def move_page(collective_id: int, page_id: int, parent_id: int):
 		"""
 		Move a page under a different parent within the same collective.
@@ -400,7 +400,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The emoji it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(page_label)
+	@confirmation_display(labels=page_label)
 	async def set_page_emoji(collective_id: int, page_id: int, emoji: str):
 		"""
 		Set or clear the emoji icon for a Collectives page.
@@ -419,7 +419,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(page_subtree_size)
-	@confirmation_labels(page_label)
+	@confirmation_display(labels=page_label)
 	async def trash_page(collective_id: int, page_id: int):
 		"""
 		Soft-delete a page by moving it to the collective's page trash.
@@ -436,7 +436,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(trashed_subtree_size)
-	@confirmation_labels(trashed_page_label)
+	@confirmation_display(labels=trashed_page_label)
 	async def restore_page(collective_id: int, page_id: int):
 		"""
 		Restore a previously trashed page back to the collective.
@@ -451,7 +451,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(trashed_subtree_size)
-	@confirmation_labels(trashed_page_label)
+	@confirmation_display(labels=trashed_page_label)
 	async def delete_page_permanently(collective_id: int, page_id: int):
 		"""
 		Permanently delete a page that is already in the trash. This cannot be undone.

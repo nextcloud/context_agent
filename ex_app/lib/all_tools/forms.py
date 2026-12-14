@@ -5,7 +5,7 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -94,7 +94,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(form_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(form_label)
+	@confirmation_display(labels=form_label)
 	async def add_question_to_form(form_id: int, question_text: str, question_type: str, is_required: bool = False, options: Optional[list[str]] = None):
 		"""
 		Add a question to an existing form
@@ -142,7 +142,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(form_size)
-	@confirmation_labels(form_label)
+	@confirmation_display(labels=form_label)
 	async def delete_form(form_id: int):
 		"""
 		Delete a form
@@ -155,7 +155,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(form_radius)
 	@reversibility(form_settings_reversibility)
 	@item_count(1)
-	@confirmation_labels(form_label)
+	@confirmation_display(labels=form_label)
 	async def update_form_settings(form_id: int, is_anonymous: Optional[bool] = None, submit_multiple: Optional[bool] = None, show_expiration: Optional[bool] = None, expires: Optional[int] = None):
 		"""
 		Update form settings

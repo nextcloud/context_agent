@@ -7,7 +7,7 @@ from nc_py_api import AsyncNextcloudApp
 
 from typing import Optional
 
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, impulse, item_count, read_only, reversibility
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -58,7 +58,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.GROUP)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(work_package_label, highlight=('title', 'description'))
+	@confirmation_display(labels=work_package_label, highlight=('title', 'description'))
 	async def create_work_package(project_id: int, title: str, description: Optional[str], assignee_id: Optional[int]):
 		"""
 		Create a new work package in a given project in OpenProject

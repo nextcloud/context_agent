@@ -6,7 +6,7 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.files import trash_enabled
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -124,7 +124,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(deletion_reversibility)
 	@item_count(1)
-	@confirmation_labels(recipe_label)
+	@confirmation_display(labels=recipe_label)
 	async def delete_recipe(recipe_id: int):
 		"""
 		Delete a recipe

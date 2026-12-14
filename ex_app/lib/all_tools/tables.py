@@ -8,7 +8,7 @@ from nc_py_api import AsyncNextcloudApp
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
@@ -159,7 +159,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(table_radius)
 	@reversibility(table_update_reversibility)
 	@item_count(1)
-	@confirmation_labels(table_label)
+	@confirmation_display(labels=table_label)
 	async def update_table(table_id: int, title: Optional[str] = None, emoji: Optional[str] = None, archived: Optional[bool] = None):
 		"""
 		Update a table's properties
@@ -189,7 +189,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(table_size)
-	@confirmation_labels(table_label)
+	@confirmation_display(labels=table_label)
 	async def delete_table(table_id: int):
 		"""
 		Delete a table and all its columns and rows
@@ -225,7 +225,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(table_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(table_label)
+	@confirmation_display(labels=table_label)
 	async def create_column(
 		table_id: int,
 		title: str,
@@ -340,7 +340,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Tables resets every usergroup flag left out of the request, with no history.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(column_label)
+	@confirmation_display(labels=column_label)
 	async def update_column(
 		column_id: int,
 		title: Optional[str] = None,
@@ -403,7 +403,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(column_size)
-	@confirmation_labels(column_label)
+	@confirmation_display(labels=column_label)
 	async def delete_column(column_id: int):
 		"""
 		Delete a column from a table. This also removes all data stored in this column for every row.
@@ -449,7 +449,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(table_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(table_label)
+	@confirmation_display(labels=table_label)
 	async def create_row(table_id: int, data: str):
 		"""
 		Create a new row in a table.
@@ -486,7 +486,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The values it overwrites are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(row_label)
+	@confirmation_display(labels=row_label)
 	async def update_row(row_id: int, data: str, view_id: Optional[int] = None):
 		"""
 		Update an existing row's data.
@@ -522,7 +522,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(row_label)
+	@confirmation_display(labels=row_label)
 	async def delete_row(row_id: int):
 		"""
 		Delete a row from a table

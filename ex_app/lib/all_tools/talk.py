@@ -14,7 +14,7 @@ from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
@@ -248,7 +248,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(highlight=('message',))
+	@confirmation_display(highlight=('message',))
 	async def send_message_to_conversation(conversation_name: str, message: str):
 		"""
 		Send a message to a conversation in the Nextcloud Talk app
@@ -351,7 +351,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(message_label, highlight=('reaction',))
+	@confirmation_display(labels=message_label, highlight=('reaction',))
 	async def add_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Add an emoji reaction to a message in a Talk conversation
@@ -370,7 +370,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(message_label)
+	@confirmation_display(labels=message_label)
 	async def remove_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Remove an emoji reaction from a message in a Talk conversation.
@@ -408,7 +408,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(message_label, highlight=('message',))
+	@confirmation_display(labels=message_label, highlight=('message',))
 	async def reply_to_message(conversation_name: str, message_id: int, message: str, silent: bool = False):
 		"""
 		Send a message as a reply to another message in a Talk conversation.
@@ -468,7 +468,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(poll_vote_label)
+	@confirmation_display(labels=poll_vote_label)
 	async def vote_on_poll(conversation_name: str, poll_id: int, option_ids: list[int]):
 		"""
 		Vote on a poll in a Talk conversation.
@@ -487,7 +487,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(poll_label)
+	@confirmation_display(labels=poll_label)
 	async def close_poll(conversation_name: str, poll_id: int):
 		"""
 		Close a poll so no more votes can be cast. Only the poll creator or a moderator can close a poll.

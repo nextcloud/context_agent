@@ -20,7 +20,7 @@ from ex_app.lib.all_tools.lib.impulse import (  # noqa: E402
 	LABEL_MAX_LENGTH,
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	describe_tool_call,
 	highlighted_arguments,
 	impulse,
@@ -44,7 +44,7 @@ async def _card_labels(card_id):
 @impulse(ImpulseRadius.GROUP)
 @reversibility(Reversibility.IRREVERSIBLE)
 @item_count(1)
-@confirmation_labels(_card_labels, highlight=('text',))
+@confirmation_display(labels=_card_labels, highlight=('text',))
 async def add_note(card_id: int, text: str):
 	"""Add a note to a card."""
 	return 'added'
@@ -53,7 +53,7 @@ async def add_note(card_id: int, text: str):
 @tool
 @impulse(ImpulseRadius.SELF)
 @read_only
-@confirmation_labels(_card_labels)
+@confirmation_display(labels=_card_labels)
 async def read_card(card_id: int):
 	"""Read a card."""
 	return CARDS[card_id]
@@ -70,21 +70,21 @@ async def send_mail(to: str, body: str):
 
 @tool
 @impulse(ImpulseRadius.SELF)
-@confirmation_labels(lambda text: {'card': text})
+@confirmation_display(labels=lambda text: {'card': text})
 async def echo(text: str):
 	"""A tool whose label is whatever it is given."""
 
 
 @tool
 @impulse(ImpulseRadius.SELF)
-@confirmation_labels(lambda text: {'swimlane': text})
+@confirmation_display(labels=lambda text: {'swimlane': text})
 async def off_list(text: str):
 	"""A tool whose label goes by a name nobody agreed on."""
 
 
 @tool
 @impulse(ImpulseRadius.SELF)
-@confirmation_labels(lambda text: f'Card "{text}"')
+@confirmation_display(labels=lambda text: f'Card "{text}"')
 async def one_line(text: str):
 	"""A tool whose label is a single string."""
 
@@ -104,7 +104,7 @@ def test_names_must_come_from_the_shared_list():
 def test_an_unknown_name_leaves_the_known_ones():
 	@tool
 	@impulse(ImpulseRadius.SELF)
-	@confirmation_labels(lambda: {'card': 'Fix login', 'swimlane': 'Backend', 'board': 'Sprint 12'})
+	@confirmation_display(labels=lambda: {'card': 'Fix login', 'swimlane': 'Backend', 'board': 'Sprint 12'})
 	async def mixed():
 		"""A tool with one name nobody agreed on."""
 
@@ -114,7 +114,7 @@ def test_an_unknown_name_leaves_the_known_ones():
 def test_several_items_stay_a_list():
 	@tool
 	@impulse(ImpulseRadius.SELF)
-	@confirmation_labels(lambda: {'recipients': ['bob@example.com', '', 'a\u200b, b'], 'options': []})
+	@confirmation_display(labels=lambda: {'recipients': ['bob@example.com', '', 'a\u200b, b'], 'options': []})
 	async def listed():
 		"""A tool naming several items under one name."""
 
@@ -141,7 +141,7 @@ async def _slow_label(text):
 
 @tool
 @impulse(ImpulseRadius.SELF)
-@confirmation_labels(_slow_label)
+@confirmation_display(labels=_slow_label)
 async def slow(text: str):
 	"""A tool whose label lookup hangs."""
 
@@ -171,7 +171,7 @@ def test_each_label_is_one_short_line():
 def test_empty_values_are_left_out():
 	@tool
 	@impulse(ImpulseRadius.SELF)
-	@confirmation_labels(lambda: {'card': 'Fix login', 'stack': None, 'board': ' '})
+	@confirmation_display(labels=lambda: {'card': 'Fix login', 'stack': None, 'board': ' '})
 	async def partial():
 		"""A tool that knows only some of its items."""
 
@@ -208,7 +208,7 @@ def test_highlight_names_what_the_call_sets():
 def test_highlight_works_without_labels():
 	@tool
 	@impulse(ImpulseRadius.SELF)
-	@confirmation_labels(highlight=('title', 'body'))
+	@confirmation_display(highlight=('title', 'body'))
 	async def create_note(body: str, title: str):
 		"""A tool with nothing to look up."""
 
@@ -219,7 +219,7 @@ def test_highlight_works_without_labels():
 
 def test_highlighting_a_parameter_the_tool_lacks_fails_at_once():
 	try:
-		@confirmation_labels(highlight=('subjct',))
+		@confirmation_display(highlight=('subjct',))
 		async def misspelled(subject: str):
 			"""A tool with a typo in its highlight."""
 	except ValueError as e:

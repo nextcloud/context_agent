@@ -90,7 +90,7 @@ class CallClassifications:
 		A call whose tool names the items it touches carries them as ``labels``, a
 		map from the names in :data:`~ex_app.lib.all_tools.lib.impulse.LABEL_FIELDS`
 		to what the items are called, see
-		:func:`~ex_app.lib.all_tools.lib.impulse.confirmation_labels`; the others
+		:func:`~ex_app.lib.all_tools.lib.impulse.confirmation_display`; the others
 		have no ``labels`` key at all. The arguments its tool highlights, the ones
 		that are what the call sends or sets, are listed by name in ``highlighted``,
 		also left out when there are none.

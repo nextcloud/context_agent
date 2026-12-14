@@ -20,7 +20,7 @@ from ex_app.lib.all_tools.context_chat import CONTEXT_CHAT_SEARCH_TASK_TYPE
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	impulse,
 	item_count,
 	read_only,
@@ -305,7 +305,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.GROUP)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(ticket_labels)
+	@confirmation_display(labels=ticket_labels)
 	async def add_zammad_internal_note(ticket_number: str, ticket: str, text: str, force: bool = False):
 		"""
 		Add an internal note to a Zammad ticket. Internal notes are seen by all agents who can see the ticket, never by the customer.

@@ -17,7 +17,7 @@ from ex_app.lib.all_tools.lib.audience import share_type_radius
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	destructive,
 	destructive_if,
 	impulse,
@@ -390,7 +390,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can read and copy the board right away; unsharing it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(board_size)
-	@confirmation_labels(board_share_label)
+	@confirmation_display(labels=board_share_label)
 	async def share_board(board_id: int, user_id: str, can_edit: bool = True, can_share: bool = False, can_manage: bool = False):
 		"""
 		Share a Deck board with a user account
@@ -419,7 +419,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The share can be made again just like it was.
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(board_size)
-	@confirmation_labels(board_share_label)
+	@confirmation_display(labels=board_share_label)
 	async def unshare_board(board_id: int, user_id: str):
 		"""
 		Stop sharing a Deck board with a user account
@@ -523,7 +523,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(stack_label, highlight=('title', 'description', 'due_date', 'start_date'))
+	@confirmation_display(labels=stack_label, highlight=('title', 'description', 'due_date', 'start_date'))
 	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None):
 		"""
 		Create a new card in a list of a kanban board in the Nextcloud Deck app.
@@ -560,7 +560,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_tag_label)
+	@confirmation_display(labels=card_tag_label)
 	async def add_card_label(board_id: int, stack_id: int, card_id: int, label_id: int):
 		"""
 		Add a label to a card
@@ -578,7 +578,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(assignment_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_user_label)
+	@confirmation_display(labels=card_user_label)
 	async def assign_card_to_user(board_id: int, stack_id: int, card_id: int, user_id: str):
 		"""
 		Assign a card to a user
@@ -598,7 +598,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Deck keeps deleted cards around for undoing the deletion.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
-	@confirmation_labels(card_label)
+	@confirmation_display(labels=card_label)
 	async def delete_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Delete a card from a board
@@ -614,7 +614,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive_if(card_update_overwrites)
 	@reversibility(card_update_reversibility)
 	@item_count(1)
-	@confirmation_labels(card_label, highlight=('title', 'description', 'due_date', 'start_date'))
+	@confirmation_display(labels=card_label, highlight=('title', 'description', 'due_date', 'start_date'))
 	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None, done: Optional[bool] = None):
 		"""
 		Update the title, description, start date, due date or done status of a card. Fields that are left out stay as they are.
@@ -685,7 +685,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_move_label)
+	@confirmation_display(labels=card_move_label)
 	async def move_card(board_id: int, stack_id: int, card_id: int, target_stack_id: int):
 		"""
 		Move a card to another stack of the same board. The card is placed at the bottom of the target stack.
@@ -709,7 +709,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_label)
+	@confirmation_display(labels=card_label)
 	async def archive_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Archive a card. Archived cards are hidden from the board but can be unarchived again.
@@ -724,7 +724,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_label)
+	@confirmation_display(labels=card_label)
 	async def unarchive_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Unarchive a previously archived card, making it visible on the board again.
@@ -739,7 +739,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_tag_label)
+	@confirmation_display(labels=card_tag_label)
 	async def remove_card_label(board_id: int, stack_id: int, card_id: int, label_id: int):
 		"""
 		Remove a label from a card
@@ -757,7 +757,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(card_user_label)
+	@confirmation_display(labels=card_user_label)
 	async def unassign_user_from_card(board_id: int, stack_id: int, card_id: int, user_id: str):
 		"""
 		Remove a user's assignment from a card
@@ -777,7 +777,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(board_label, highlight=('title',))
+	@confirmation_display(labels=board_label, highlight=('title',))
 	async def create_stack(board_id: int, title: str):
 		"""
 		Create a new stack (list/column) on a board. The stack is added after the existing stacks.
@@ -798,7 +798,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(stack_label, highlight=('title',))
+	@confirmation_display(labels=stack_label, highlight=('title',))
 	async def rename_stack(board_id: int, stack_id: int, title: str):
 		"""
 		Rename a stack (list/column) on a board
@@ -827,7 +827,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Deck keeps deleted stacks around for undoing the deletion.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(stack_size)
-	@confirmation_labels(stack_label)
+	@confirmation_display(labels=stack_label)
 	async def delete_stack(board_id: int, stack_id: int):
 		"""
 		Delete a stack (list/column) from a board, together with all cards on it
@@ -875,7 +875,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever sees the board may have read it.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(highlight=('message',))
+	@confirmation_display(highlight=('message',))
 	async def add_card_comment(card_id: int, message: str, parent_id: Optional[int] = None):
 		"""
 		Add a comment to a Deck card

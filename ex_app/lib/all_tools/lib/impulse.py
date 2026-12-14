@@ -74,7 +74,7 @@ unconditionally.
 
 None of this tells the user *which* item a call touches. Tools are mostly called
 with IDs, so a call the user is asked about can say no more than "card 4711". A
-tool can name it with :func:`confirmation_labels`, which the confirmation dialog
+tool can name it with :func:`confirmation_display`, which the confirmation dialog
 shows with the action.
 """
 import asyncio
@@ -159,7 +159,7 @@ _ALWAYS_ALLOW_ATTR = 'impulse_always_allow'
 # The radius passed to impulse() when it is a constant rather than a hook, kept so
 # it can be read without calling anything: see static_classification().
 _STATIC_RADIUS_ATTR = 'impulse_static_radius'
-_LABEL_ATTR = 'impulse_confirmation_labels'
+_LABEL_ATTR = 'impulse_confirmation_display'
 _HIGHLIGHT_ATTR = 'impulse_confirmation_highlight'
 
 # The names a confirmation label may go by, shared by every tool so the same
@@ -518,15 +518,16 @@ def is_always_confirmed(tool) -> bool:
 	return bool(getattr(tool_action, _ALWAYS_CONFIRM_ATTR, False))
 
 
-def confirmation_labels(hook=None, *, highlight=()):
-	"""Attach what the user is shown of the items a call they confirm touches.
+def confirmation_display(*, labels=None, highlight=()):
+	"""Attach what the user is shown of a call they confirm: the items it touches
+	(``labels``) and what it sends or sets (``highlight``).
 
 	Without it the confirmation dialog falls back to the tool name and the first
-	few arguments, which for most tools are IDs. The hook takes (a subset of) the
-	tool's parameters, like an impulse hook, and returns the items by name, under
-	the names in :data:`LABEL_FIELDS`, most specific first; a field naming several
-	items, like the recipients of a mail, takes a list. It may be async and may
-	look the items up::
+	few arguments, which for most tools are IDs. ``labels`` is a hook that takes (a
+	subset of) the tool's parameters, like an impulse hook, and returns the items by
+	name, under the names in :data:`LABEL_FIELDS`, most specific first; a field
+	naming several items, like the recipients of a mail, takes a list. It may be
+	async and may look the items up::
 
 		async def _card_labels(board_id, card_id):
 			card = await get_card(nc, board_id, card_id)
@@ -534,7 +535,7 @@ def confirmation_labels(hook=None, *, highlight=()):
 
 		@tool
 		@impulse(ImpulseRadius.GROUP)
-		@confirmation_labels(_card_labels)
+		@confirmation_display(labels=_card_labels)
 		async def move_card(board_id: int, card_id: int, stack_id: int): ...
 
 	Build the label from what the call will actually act on: look the item up by
@@ -557,10 +558,10 @@ def confirmation_labels(hook=None, *, highlight=()):
 	them, so unlike the labels they need no lookup, and a tool with nothing to look
 	up can highlight alone::
 
-		@confirmation_labels(_mail_labels, highlight=('subject', 'body'))
+		@confirmation_display(labels=_mail_labels, highlight=('subject', 'body'))
 		async def send_email(subject: str, body: str, account_id: int): ...
 
-		@confirmation_labels(highlight=('title',))
+		@confirmation_display(highlight=('title',))
 		async def create_board(title: str): ...
 
 	The Assistant translates the names of highlighted arguments (highlightNames in
@@ -576,7 +577,7 @@ def confirmation_labels(hook=None, *, highlight=()):
 		if unknown:
 			# A misspelled name would quietly highlight nothing.
 			raise ValueError(f'{tool_func.__name__} has no parameters {unknown} to highlight')
-		setattr(tool_func, _LABEL_ATTR, hook)
+		setattr(tool_func, _LABEL_ATTR, labels)
 		setattr(tool_func, _HIGHLIGHT_ATTR, highlight)
 		return tool_func
 
@@ -664,7 +665,7 @@ def _select_hook_kwargs(hook, tool_args: dict) -> dict:
 	Tool arguments come from a model, so they can be incomplete or carry keys the
 	hook never asked about. Filtering here keeps hooks free of defensive noise.
 	Shared by all hooks: impulse radius, :func:`destructive_if`,
-	:func:`reversibility`, :func:`item_count` and :func:`confirmation_labels`.
+	:func:`reversibility`, :func:`item_count` and :func:`confirmation_display`.
 	"""
 	try:
 		parameters = inspect.signature(hook).parameters

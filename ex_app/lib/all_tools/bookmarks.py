@@ -7,7 +7,7 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_labels, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -127,7 +127,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(folder_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(folder_label)
+	@confirmation_display(labels=folder_label)
 	async def create_bookmark(url: str, title: Optional[str] = None, description: Optional[str] = None, tags: Optional[list[str]] = None, folder_id: Optional[int] = None):
 		"""
 		Create a new bookmark
@@ -162,7 +162,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The description, tags and folders it replaces are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(bookmark_update_label)
+	@confirmation_display(labels=bookmark_update_label)
 	async def update_bookmark(bookmark_id: int, url: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None, tags: Optional[list[str]] = None, folders: Optional[list[int]] = None):
 		"""
 		Update an existing bookmark
@@ -197,7 +197,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(bookmark_label)
+	@confirmation_display(labels=bookmark_label)
 	async def delete_bookmark(bookmark_id: int):
 		"""
 		Delete a bookmark
@@ -228,7 +228,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(folder_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(folder_label)
+	@confirmation_display(labels=folder_label)
 	async def create_bookmark_folder(title: str, parent_folder_id: Optional[int] = None):
 		"""
 		Create a new bookmark folder

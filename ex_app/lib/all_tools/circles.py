@@ -12,7 +12,7 @@ from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
@@ -205,7 +205,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# A new member sees what the team holds right away; removing them later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(new_member_label)
+	@confirmation_display(labels=new_member_label)
 	async def add_member_to_circle(circle_id: str, member_id: str, member_type: int = TYPE_USER):
 		"""
 		Add a member to a circle (team)
@@ -228,7 +228,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(removed_member_label)
+	@confirmation_display(labels=removed_member_label)
 	async def remove_member_from_circle(circle_id: str, member_id: str):
 		"""
 		Remove a member from a circle (team)
@@ -245,7 +245,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The name and description it replaces are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(circle_label, highlight=('name',))
+	@confirmation_display(labels=circle_label, highlight=('name',))
 	async def update_circle(circle_id: str, name: Optional[str] = None, description: Optional[str] = None):
 		"""
 		Update circle (team) information
@@ -266,7 +266,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(circle_size)
-	@confirmation_labels(circle_label)
+	@confirmation_display(labels=circle_label)
 	async def delete_circle(circle_id: str):
 		"""
 		Delete a circle (team)
@@ -285,7 +285,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can read and copy it right away; revoking it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(shared_tree_count)
-	@confirmation_labels(shared_circle_label)
+	@confirmation_display(labels=shared_circle_label)
 	async def share_with_circle(path: str, circle_id: str, permissions: int = 19):
 		"""
 		Share a file or folder with a circle (team)

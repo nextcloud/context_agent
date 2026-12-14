@@ -9,7 +9,7 @@ from ex_app.lib.all_tools.lib.files import count_share_tree, count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
-	confirmation_labels,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
@@ -127,7 +127,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can edit, delete or reshare right away; lowering them later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(existing_share_count)
-	@confirmation_labels(share_label)
+	@confirmation_display(labels=share_label)
 	async def update_share_permissions(share_id: int, permissions: int):
 		"""
 		Update permissions for an existing share
@@ -144,7 +144,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(share_deletion_reversibility)
 	@item_count(existing_share_count)
-	@confirmation_labels(share_label)
+	@confirmation_display(labels=share_label)
 	async def delete_share(share_id: int):
 		"""
 		Remove/delete a share
