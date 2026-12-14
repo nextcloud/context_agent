@@ -47,6 +47,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@always_confirm
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(highlight=('title', 'prompt'))
 	async def create_scheduled_task(title: str, prompt: str, recurrence_rule: str, timezone: str|None = None, starts_at: None|str = None, config: RunnableConfig = None):
 		"""
 		Create a Scheduled Task for the assistant that will be carried out autonomously.
@@ -104,7 +105,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@always_confirm
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(scheduled_task_label)
+	@confirmation_labels(scheduled_task_label, highlight=('title', 'prompt'))
 	async def update_scheduled_task(id: int, title: None|str = None, prompt: None|str = None, recurrence_rule: None|str = None, timezone: str|None = None, starts_at: None|str = None):
 		"""
 		Update a assistant Scheduled Task

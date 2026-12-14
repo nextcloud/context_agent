@@ -248,6 +248,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(highlight=('message',))
 	async def send_message_to_conversation(conversation_name: str, message: str):
 		"""
 		Send a message to a conversation in the Nextcloud Talk app
@@ -350,7 +351,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(message_label)
+	@confirmation_labels(message_label, highlight=('reaction',))
 	async def add_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Add an emoji reaction to a message in a Talk conversation
@@ -407,7 +408,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(message_label)
+	@confirmation_labels(message_label, highlight=('message',))
 	async def reply_to_message(conversation_name: str, message_id: int, message: str, silent: bool = False):
 		"""
 		Send a message as a reply to another message in a Talk conversation.

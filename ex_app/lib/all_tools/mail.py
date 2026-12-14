@@ -162,7 +162,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(recipient_count)
-	@confirmation_labels(mail_label)
+	@confirmation_labels(mail_label, highlight=('subject', 'body'))
 	async def send_email(subject: str, body: str, account_id: int, from_email: str, to_emails: list[str]):
 		"""
 		Send an email to a list of email addresses

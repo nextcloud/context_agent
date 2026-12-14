@@ -523,7 +523,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(stack_label)
+	@confirmation_labels(stack_label, highlight=('title', 'description', 'due_date', 'start_date'))
 	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None):
 		"""
 		Create a new card in a list of a kanban board in the Nextcloud Deck app.
@@ -614,7 +614,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive_if(card_update_overwrites)
 	@reversibility(card_update_reversibility)
 	@item_count(1)
-	@confirmation_labels(card_label)
+	@confirmation_labels(card_label, highlight=('title', 'description', 'due_date', 'start_date'))
 	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None, done: Optional[bool] = None):
 		"""
 		Update the title, description, start date, due date or done status of a card. Fields that are left out stay as they are.
@@ -777,7 +777,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(board_label)
+	@confirmation_labels(board_label, highlight=('title',))
 	async def create_stack(board_id: int, title: str):
 		"""
 		Create a new stack (list/column) on a board. The stack is added after the existing stacks.
@@ -798,7 +798,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(stack_label)
+	@confirmation_labels(stack_label, highlight=('title',))
 	async def rename_stack(board_id: int, stack_id: int, title: str):
 		"""
 		Rename a stack (list/column) on a board
@@ -875,6 +875,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever sees the board may have read it.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_labels(highlight=('message',))
 	async def add_card_comment(card_id: int, message: str, parent_id: Optional[int] = None):
 		"""
 		Add a comment to a Deck card

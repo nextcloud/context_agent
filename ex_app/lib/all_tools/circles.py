@@ -245,7 +245,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The name and description it replaces are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(circle_label)
+	@confirmation_labels(circle_label, highlight=('name',))
 	async def update_circle(circle_id: str, name: Optional[str] = None, description: Optional[str] = None):
 		"""
 		Update circle (team) information

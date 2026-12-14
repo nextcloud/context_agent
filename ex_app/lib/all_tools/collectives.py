@@ -311,7 +311,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(parent_page_label)
+	@confirmation_labels(parent_page_label, highlight=('title',))
 	async def create_page(collective_id: int, parent_id: int, title: str):
 		"""
 		Create a new page in a Collective as a child of an existing page.
@@ -364,7 +364,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The title it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(page_label)
+	@confirmation_labels(page_label, highlight=('title',))
 	async def rename_page(collective_id: int, page_id: int, title: str):
 		"""
 		Change the title of a Collectives page. Also renames the underlying .md file on disk.

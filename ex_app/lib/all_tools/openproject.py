@@ -58,7 +58,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(ImpulseRadius.GROUP)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	@confirmation_labels(work_package_label)
+	@confirmation_labels(work_package_label, highlight=('title', 'description'))
 	async def create_work_package(project_id: int, title: str, description: Optional[str], assignee_id: Optional[int]):
 		"""
 		Create a new work package in a given project in OpenProject
