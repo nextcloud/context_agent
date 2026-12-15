@@ -76,8 +76,11 @@ def test_modified_since_leaves_out_events_last_changed_before_it():
 	assert _search('2026-12-14T16:00:00+02:00') == (['Review'], 1, [])
 
 
-def test_an_event_changed_exactly_at_modified_since_is_left_out():
-	assert _search('2026-12-14T15:30:00Z') == ([], 0, [])
+def test_an_event_changed_in_the_same_second_as_modified_since_is_kept():
+	# the server stores whole seconds, so a change at 15:30:00.900 reads as 15:30:00
+	assert _search('2026-12-14T15:30:00Z') == (['Review'], 1, [])
+	assert _search('2026-12-14T15:30:00.400Z') == (['Review'], 1, [])
+	assert _search('2026-12-14T15:30:01Z') == ([], 0, [])
 
 
 def test_modified_since_needs_a_utc_offset():

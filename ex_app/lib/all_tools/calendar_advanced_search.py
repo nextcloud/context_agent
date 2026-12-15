@@ -67,14 +67,16 @@ async def get_tools(nc: AsyncNextcloudApp):
         An empty complete result proves no matching events. Never infer absence when complete is false.
         If a result is incomplete, narrow the date range, calendars or search terms before retrying.
         Use modified_since to find events in the range that were created or changed after a point in time.
-        Deleted events are not listed, so modified_since cannot show that an event was removed.
+        Deleted events and events moved out of the range are not listed, so modified_since only covers events whose
+        current time is in the range and cannot show that an event was removed or moved away.
         :param range_start: Inclusive range start, for example 2026-10-01T00:00:00+02:00.
         :param range_end: Exclusive range end, no more than 370 days after range_start.
         :param calendar_names: Optional exact calendar display names. Searches every event calendar when omitted.
         :param text_term_groups: Optional groups of case-insensitive substring alternatives.
         :param limit: Maximum events returned, from 1 to 100.
         :param modified_since: Optional date-time with a UTC offset or Z; only events the server stored as
-            created or changed after it. A change to one occurrence of a recurring event counts for the whole series.
+            created or changed after it, to the second: an event changed in the same second is listed too.
+            A change to one occurrence of a recurring event counts for the whole series.
         :return: Matching event fields, with last_modified when the server stored the event, plus explicit
             completeness, truncation and failure metadata.
         """

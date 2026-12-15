@@ -181,17 +181,19 @@ def parse_calendar_data(
 ) -> tuple[list[CalendarResource], int, bool]:
     """Extract bounded iCalendar resources and retain whether the server response was only partly processed.
 
-    With modified_after, resources the server last changed at or before it are left out. A resource without
-    a readable last-modified time is kept, as it cannot be shown to be unchanged.
+    With modified_after, resources the server last changed before it are left out. The server keeps whole
+    seconds, so a resource changed in the same second as modified_after is kept, as is one without a readable
+    last-modified time: neither can be shown to be unchanged.
     """
     _check_xml_size(xml_text)
     root = _parse_xml(xml_text)
     resources = []
     failed_resources = 0
     truncated = False
+    modified_second = modified_after.replace(microsecond=0) if modified_after is not None else None
     for response in root.findall("d:response", NAMESPACES):
         last_modified = _last_modified(response)
-        if modified_after is not None and last_modified is not None and last_modified <= modified_after:
+        if modified_second is not None and last_modified is not None and last_modified < modified_second:
             continue
         calendar_data = None
         for propstat in response.findall("d:propstat", NAMESPACES):
