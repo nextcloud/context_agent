@@ -604,7 +604,8 @@ async def describe_tool_call(tool, tool_args: dict) -> dict[str, str | list[str]
 		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' took over {LABEL_TIMEOUT_SECONDS}s, showing it without a label")
 		return None
 	except Exception as e:  # noqa: BLE001 - a hook must never break a tool call
-		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' failed ({e!r}), showing it without a label")
+		# Only the type: hooks raise with the names of what they looked up, which do not belong in the log.
+		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' failed ({type(e).__name__}), showing it without a label")
 		return None
 	if label is None:
 		return None
