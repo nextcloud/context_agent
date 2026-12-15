@@ -55,6 +55,7 @@ async def get_tools(nc: AsyncNextcloudApp):
         calendar_names: list[str] | None = None,
         text_term_groups: list[list[str]] | None = None,
         limit: int = 50,
+        modified_since: str | None = None,
     ):
         """Search the current user's calendar events in a required, bounded time range.
 
@@ -65,12 +66,17 @@ async def get_tools(nc: AsyncNextcloudApp):
         Supply likely synonyms or translations as alternatives when the user's wording and calendar language may differ.
         An empty complete result proves no matching events. Never infer absence when complete is false.
         If a result is incomplete, narrow the date range, calendars or search terms before retrying.
+        Use modified_since to find events in the range that were created or changed after a point in time.
+        Deleted events are not listed, so modified_since cannot show that an event was removed.
         :param range_start: Inclusive range start, for example 2026-10-01T00:00:00+02:00.
         :param range_end: Exclusive range end, no more than 370 days after range_start.
         :param calendar_names: Optional exact calendar display names. Searches every event calendar when omitted.
         :param text_term_groups: Optional groups of case-insensitive substring alternatives.
         :param limit: Maximum events returned, from 1 to 100.
-        :return: Matching event fields plus explicit completeness, truncation and failure metadata.
+        :param modified_since: Optional date-time with a UTC offset or Z; only events the server stored as
+            created or changed after it. A change to one occurrence of a recurring event counts for the whole series.
+        :return: Matching event fields, with last_modified when the server stored the event, plus explicit
+            completeness, truncation and failure metadata.
         """
         try:
             bounds, requested_names, term_groups, result_limit = validate_search(
@@ -79,6 +85,7 @@ async def get_tools(nc: AsyncNextcloudApp):
                 calendar_names,
                 text_term_groups,
                 limit,
+                modified_since,
             )
         except ValueError as exception:
             # Model-generated tool arguments are reported as a structured result, not a tool exception.
@@ -159,6 +166,7 @@ async def _search_calendar_events(
             "end": bounds.end.isoformat(),
             "end_exclusive": True,
         },
+        **({"modified_since": bounds.modified_after.isoformat()} if bounds.modified_after else {}),
         "complete": complete,
         "truncated": truncated,
         "calendars_searched": [calendar.name for calendar in selected_calendars],
@@ -260,7 +268,7 @@ def _process_calendar_response(
     occurrence_limit: int,
 ) -> tuple[list[dict], int, list[dict], bool]:
     """Process one calendar response without letting a bad resource discard its other events."""
-    resources, failed_resources, resource_truncated = parse_calendar_data(xml_text)
+    resources, failed_resources, resource_truncated = parse_calendar_data(xml_text, bounds.modified_after)
     failures = []
     if failed_resources:
         failures.append(
@@ -288,7 +296,7 @@ def _process_calendar_response(
     for resource in resources:
         try:
             expansion = expand_and_filter_events_bounded(
-                resource,
+                resource.data,
                 calendar.name,
                 bounds,
                 term_groups,
@@ -300,6 +308,8 @@ def _process_calendar_response(
             remaining_occurrences -= expansion.processing_cost
             for event in expansion.events:
                 event["_calendar_href"] = calendar.href
+                if resource.last_modified is not None:
+                    event["last_modified"] = resource.last_modified.isoformat()
                 identity = event_identity(event)
                 matched_identities.add(identity)
                 _retain_earliest_event(retained_events, identity, event, result_limit, bounds)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import recurring_ical_events
@@ -50,6 +51,15 @@ class CalendarCollection:
 class SearchBounds:
     start: datetime
     end: datetime
+    # Only events whose calendar resource the server changed after this are searched.
+    modified_after: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CalendarResource:
+    data: str
+    # When the server last stored the resource, if it said so.
+    last_modified: datetime | None
 
 
 @dataclass(frozen=True)
@@ -65,6 +75,7 @@ def validate_search(
     calendar_names: list[str] | None,
     text_term_groups: list[list[str]] | None,
     limit: int,
+    modified_since: str | None = None,
 ) -> tuple[SearchBounds, list[str] | None, list[list[str]], int]:
     """Validate and bound model-supplied arguments before any CalDAV request is made."""
     start = _parse_bound(range_start, "range_start")
@@ -73,11 +84,13 @@ def validate_search(
         raise ValueError("range_start must be before range_end")
     if end - start > timedelta(days=MAX_RANGE_DAYS):
         raise ValueError(f"Calendar searches may span at most {MAX_RANGE_DAYS} days")
+    modified_after = _parse_bound(modified_since, "modified_since") if modified_since is not None else None
 
     result_limit = _validate_result_limit(limit)
     validated_names = _validate_calendar_names(calendar_names)
     groups = _validate_text_term_groups(text_term_groups)
-    return SearchBounds(start=start, end=end), validated_names, groups, result_limit
+    bounds = SearchBounds(start=start, end=end, modified_after=modified_after)
+    return bounds, validated_names, groups, result_limit
 
 
 def _validate_result_limit(limit: int) -> int:
@@ -162,14 +175,24 @@ def parse_calendar_home(xml_text: str) -> str:
     return _parse_href_property(xml_text, "c:calendar-home-set")
 
 
-def parse_calendar_data(xml_text: str) -> tuple[list[str], int, bool]:
-    """Extract bounded iCalendar resources and retain whether the server response was only partly processed."""
+def parse_calendar_data(
+    xml_text: str,
+    modified_after: datetime | None = None,
+) -> tuple[list[CalendarResource], int, bool]:
+    """Extract bounded iCalendar resources and retain whether the server response was only partly processed.
+
+    With modified_after, resources the server last changed at or before it are left out. A resource without
+    a readable last-modified time is kept, as it cannot be shown to be unchanged.
+    """
     _check_xml_size(xml_text)
     root = _parse_xml(xml_text)
     resources = []
     failed_resources = 0
     truncated = False
     for response in root.findall("d:response", NAMESPACES):
+        last_modified = _last_modified(response)
+        if modified_after is not None and last_modified is not None and last_modified <= modified_after:
+            continue
         calendar_data = None
         for propstat in response.findall("d:propstat", NAMESPACES):
             status = propstat.findtext("d:status", default="", namespaces=NAMESPACES)
@@ -190,8 +213,23 @@ def parse_calendar_data(xml_text: str) -> tuple[list[str], int, bool]:
         if len(resources) >= MAX_RESOURCES_PER_CALENDAR:
             truncated = True
             continue
-        resources.append(calendar_data)
+        resources.append(CalendarResource(data=calendar_data, last_modified=last_modified))
     return resources, failed_resources, truncated
+
+
+def _last_modified(response: Any) -> datetime | None:
+    for propstat in response.findall("d:propstat", NAMESPACES):
+        if " 200 " not in propstat.findtext("d:status", default="", namespaces=NAMESPACES):
+            continue
+        text = propstat.findtext("d:prop/d:getlastmodified", default="", namespaces=NAMESPACES).strip()
+        if not text:
+            continue
+        try:
+            parsed = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
 
 
 def expand_and_filter_events(
@@ -649,6 +687,7 @@ def calendar_query_body(bounds: SearchBounds) -> str:
 <c:calendar-query xmlns:d="{DAV_NAMESPACE}" xmlns:c="{CALDAV_NAMESPACE}">
   <d:prop>
     <d:getetag />
+    <d:getlastmodified />
     <c:calendar-data />
   </d:prop>
   <c:filter>
