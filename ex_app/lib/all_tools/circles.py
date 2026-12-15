@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import asyncio
 import json
 from typing import Optional
 from langchain_core.tools import tool
@@ -9,12 +10,14 @@ from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.users import display_name
 
 # Nextcloud Circles member type constants
 TYPE_USER = 1
@@ -93,6 +96,46 @@ async def get_tools(nc: AsyncNextcloudApp):
 		members = await nc.ocs('GET', f'/ocs/v2.php/apps/circles/circles/{circle_id}/members')
 		return 1 + len(members or [])
 
+	async def circle_name(circle_id):
+		"""The team's name as Nextcloud holds it under this id."""
+		_validate_circle_id(circle_id)
+		circle = await nc.ocs('GET', f'/ocs/v2.php/apps/circles/circles/{circle_id}')
+		name = (circle or {}).get('displayName') or (circle or {}).get('name')
+		if not name:
+			raise ValueError(f'No team {circle_id!r}')
+		return name
+
+	async def circle_label(circle_id):
+		"""Name the team by what it is called now, not by a new name the call may set."""
+		return {'team': await circle_name(circle_id)}
+
+	async def shared_circle_label(path, circle_id):
+		"""The path is what the call shares, so it can be named as given."""
+		return {'file': path, 'team': await circle_name(circle_id)}
+
+	async def new_member_label(circle_id, member_id, member_type=TYPE_USER):
+		"""Name the team and who joins it.
+
+		Only a user has a display name to look up; a group, mail address or team is
+		named by the id it is added under.
+		"""
+		_validate_member_id(member_id)
+		member = await display_name(nc, member_id) if member_type == TYPE_USER else member_id
+		return {'member': member, 'team': await circle_name(circle_id)}
+
+	async def removed_member_label(circle_id, member_id):
+		"""Name the member by the team's own member list, which the removal goes by."""
+		_validate_circle_id(circle_id)
+		_validate_member_id(member_id)
+		name, members = await asyncio.gather(
+			circle_name(circle_id),
+			nc.ocs('GET', f'/ocs/v2.php/apps/circles/circles/{circle_id}/members'),
+		)
+		for member in members or []:
+			if member_id in (member.get('id'), member.get('singleId')):
+				return {'member': member.get('displayName') or member_id, 'team': name}
+		raise ValueError(f'No member {member_id!r} in team {circle_id!r}')
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
@@ -154,6 +197,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# A new member sees what the team holds right away; removing them later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=new_member_label)
 	async def add_member_to_circle(circle_id: str, member_id: str, member_type: int = TYPE_USER):
 		"""
 		Add a member to a circle (team)
@@ -176,6 +220,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=removed_member_label)
 	async def remove_member_from_circle(circle_id: str, member_id: str):
 		"""
 		Remove a member from a circle (team)
@@ -192,6 +237,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The name and description it replaces are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=circle_label, highlight=('name',))
 	async def update_circle(circle_id: str, name: Optional[str] = None, description: Optional[str] = None):
 		"""
 		Update circle (team) information
@@ -212,6 +258,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(circle_size)
+	@confirmation_display(labels=circle_label)
 	async def delete_circle(circle_id: str):
 		"""
 		Delete a circle (team)
@@ -230,6 +277,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can read and copy it right away; revoking it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(shared_tree_count)
+	@confirmation_display(labels=shared_circle_label)
 	async def share_with_circle(path: str, circle_id: str, permissions: int = 19):
 		"""
 		Share a file or folder with a circle (team)

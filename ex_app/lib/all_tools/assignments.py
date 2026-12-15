@@ -12,6 +12,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
 	always_confirm,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
@@ -34,11 +35,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'GET', '/ocs/v2.php/apps/assistant/chat/sessions', params={'isAssignment': 'true'}, response_type='json'
 		)
 
+	async def scheduled_task_label(id):
+		"""Name the Scheduled Task by the title the assistant holds for this id."""
+		sessions = await get_assignment_sessions()
+		title = next((session.get('title') for session in sessions if session.get('assignment_id') == int(id)), None)
+		# A session without a title names nothing, so the task is shown as it was before.
+		return {'scheduled_task': title} if title else None
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@always_confirm
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(highlight=('title', 'prompt'))
 	async def create_scheduled_task(title: str, prompt: str, recurrence_rule: str, timezone: str|None = None, starts_at: None|str = None, config: RunnableConfig = None):
 		"""
 		Create a Scheduled Task for the assistant that will be carried out autonomously.
@@ -96,6 +105,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@always_confirm
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=scheduled_task_label, highlight=('title', 'prompt'))
 	async def update_scheduled_task(id: int, title: None|str = None, prompt: None|str = None, recurrence_rule: None|str = None, timezone: str|None = None, starts_at: None|str = None):
 		"""
 		Update a assistant Scheduled Task
@@ -143,6 +153,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=scheduled_task_label)
 	async def delete_scheduled_task(id: int):
 		"""
 		Delete a recurring Assistant Scheduled Task

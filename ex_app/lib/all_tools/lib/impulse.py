@@ -71,8 +71,15 @@ turns into the markers above.
 All of them feed a :class:`ConfirmationPolicy`, which compares them against
 their admin-configured thresholds and honours :func:`always_confirm`
 unconditionally.
+
+None of this tells the user *which* item a call touches. Tools are mostly called
+with IDs, so a call the user is asked about can say no more than "card 4711". A
+tool can name it with :func:`confirmation_display`, which the confirmation dialog
+shows with the action.
 """
+import asyncio
 import inspect
+import unicodedata
 from dataclasses import dataclass
 from enum import IntEnum
 
@@ -152,6 +159,30 @@ _ALWAYS_ALLOW_ATTR = 'impulse_always_allow'
 # The radius passed to impulse() when it is a constant rather than a hook, kept so
 # it can be read without calling anything: see static_classification().
 _STATIC_RADIUS_ATTR = 'impulse_static_radius'
+_LABEL_ATTR = 'impulse_confirmation_display'
+_HIGHLIGHT_ATTR = 'impulse_confirmation_highlight'
+
+# The names a confirmation label may go by, shared by every tool so the same
+# thing is always called the same: a client shows them as they are, or translates
+# them, and a name is never renamed once clients rely on it. The Assistant keeps a
+# translated name for each (labelNames in src/components/ChattyLLM/AgencyAction.vue),
+# so a name added here wants one there too; until then it shows untranslated.
+LABEL_FIELDS = frozenset({
+	'board', 'stack', 'card', 'target_stack', 'card_label', 'user',
+	'table', 'column', 'row',
+	'collective', 'page', 'parent_page', 'target_page',
+	'form', 'bookmark', 'folder', 'target_folders', 'recipe',
+	'file', 'shared_with', 'public_link', 'team', 'member',
+	'sender', 'recipients', 'scheduled_task', 'project', 'assignee',
+	'conversation', 'author', 'message', 'poll', 'options',
+	'ticket', 'ticket_number',
+})
+
+# A label names an item, it is not a place for the text being sent: longer
+# values are cut. A field naming several items holds a list of them.
+LABEL_MAX_LENGTH = 100
+# A label is only worth so much of a wait: past this the call is shown without one.
+LABEL_TIMEOUT_SECONDS = 5
 
 # The parameter an item count hook declares to be told how far to count.
 COUNT_LIMIT_PARAM = 'count_limit'
@@ -496,6 +527,141 @@ def is_always_confirmed(tool) -> bool:
 	return bool(getattr(tool_action, _ALWAYS_CONFIRM_ATTR, False))
 
 
+def confirmation_display(*, labels=None, highlight=()):
+	"""Attach what the user is shown of a call they confirm: the items it touches
+	(``labels``) and what it sends or sets (``highlight``).
+
+	Without it the confirmation dialog falls back to the tool name and the first
+	few arguments, which for most tools are IDs. ``labels`` is a hook that takes (a
+	subset of) the tool's parameters, like an impulse hook, and returns the items by
+	name, under the names in :data:`LABEL_FIELDS`, most specific first; a field
+	naming several items, like the recipients of a mail, takes a list. It may be
+	async and may look the items up::
+
+		async def _card_labels(board_id, card_id):
+			card = await get_card(nc, board_id, card_id)
+			return {'card': card.title, 'board': card.board_title}
+
+		@tool
+		@impulse(ImpulseRadius.GROUP)
+		@confirmation_display(labels=_card_labels)
+		async def move_card(board_id: int, card_id: int, stack_id: int): ...
+
+	Build the label from what the call will actually act on: look the item up by
+	the ID the tool uses, never echo arguments that only describe it. The model
+	writes the arguments, and the labels are what the user reads to know what they
+	confirm -- a tool taking ``ticket_id`` and a ``ticket_title`` for show would let
+	a model that was talked into it present a note on one ticket as a note on
+	another. The arguments stay visible in the details, but the labels are what is
+	read.
+
+	It only runs for calls the user is asked about. A hook that raises, returns
+	nothing or takes longer than :data:`LABEL_TIMEOUT_SECONDS` leaves the call
+	without labels, so the dialog shows it as before -- unlike the classification
+	hooks, a missing label hides nothing worth asking. A name not in
+	:data:`LABEL_FIELDS` is left out, and the others are kept.
+
+	``highlight`` names the arguments that are what the call sends or sets -- the
+	subject and body of a mail, the new title of a card -- so the user reads them
+	next to the labels rather than among the ids. They are shown as the call has
+	them, so unlike the labels they need no lookup, and a tool with nothing to look
+	up can highlight alone::
+
+		@confirmation_display(labels=_mail_labels, highlight=('subject', 'body'))
+		async def send_email(subject: str, body: str, account_id: int): ...
+
+		@confirmation_display(highlight=('title',))
+		async def create_board(title: str): ...
+
+	The Assistant translates the names of highlighted arguments (highlightNames in
+	src/components/ChattyLLM/AgencyAction.vue), so renaming a highlighted
+	parameter, or highlighting a new name, wants a change there too; until then
+	the name shows untranslated.
+	"""
+	highlight = tuple(highlight)
+
+	def decorator(tool_func):
+		parameters = inspect.signature(tool_func).parameters
+		unknown = [name for name in highlight if name not in parameters]
+		if unknown:
+			# A misspelled name would quietly highlight nothing.
+			raise ValueError(f'{tool_func.__name__} has no parameters {unknown} to highlight')
+		setattr(tool_func, _LABEL_ATTR, labels)
+		setattr(tool_func, _HIGHLIGHT_ATTR, highlight)
+		return tool_func
+
+	return decorator
+
+
+def highlighted_arguments(tool, tool_args: dict) -> list[str]:
+	"""The arguments of this call its tool highlights, in the tool's order, left
+	out when the call does not set them."""
+	tool_action = _tool_action(tool)
+	highlight = getattr(tool_action, _HIGHLIGHT_ATTR, ()) if tool_action is not None else ()
+	return [name for name in highlight if (tool_args or {}).get(name) not in (None, '', [])]
+
+
+async def describe_tool_call(tool, tool_args: dict) -> dict[str, str | list[str]] | None:
+	"""The labels a call is confirmed under, or None when its tool gives none."""
+	tool_action = _tool_action(tool)
+	hook = getattr(tool_action, _LABEL_ATTR, None) if tool_action is not None else None
+	if hook is None:
+		return None
+	try:
+		label = await asyncio.wait_for(_run_hook(hook, tool_args), LABEL_TIMEOUT_SECONDS)
+	except asyncio.TimeoutError:
+		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' took over {LABEL_TIMEOUT_SECONDS}s, showing it without a label")
+		return None
+	except Exception as e:  # noqa: BLE001 - a hook must never break a tool call
+		# Only the type: hooks raise with the names of what they looked up, which do not belong in the log.
+		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' failed ({type(e).__name__}), showing it without a label")
+		return None
+	if label is None:
+		return None
+	if not isinstance(label, dict):
+		# Only the type: the value names items, and item names do not belong in the log.
+		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' returned a {type(label).__name__} rather than a map of labels; showing it without a label")
+		return None
+	unknown = sorted(str(name) for name in label if name not in LABEL_FIELDS)
+	if unknown:
+		# A name nobody agreed on would be shown to nobody's standard; the tests catch it.
+		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' used {unknown}, which are not in LABEL_FIELDS; leaving them out")
+	labels = {}
+	for name, value in label.items():
+		if name not in LABEL_FIELDS:
+			continue
+		value = [_clean_label(item) for item in value] if isinstance(value, (list, tuple)) else _clean_label(value)
+		value = [item for item in value if item] if isinstance(value, list) else value
+		if value:
+			labels[name] = value
+	return labels or None
+
+
+def _clean_label(value) -> str:
+	"""One line of visible text, no longer than :data:`LABEL_MAX_LENGTH`."""
+	if value is None:
+		return ''
+	value = ' '.join(_strip_invisible(str(value)).split())
+	if len(value) > LABEL_MAX_LENGTH:
+		value = value[:LABEL_MAX_LENGTH - 1].rstrip() + '…'
+	return value
+
+
+def _strip_invisible(text: str) -> str:
+	"""Drop what would make a label read other than it is.
+
+	Labels carry titles other people chose -- a Zammad ticket is titled by whoever
+	mailed in. Bidirectional overrides (U+202E) would reorder what the user reads,
+	and zero-width characters can hide text in plain sight, so format characters
+	go; control characters become spaces, like the line breaks among them.
+	"""
+	return ''.join(
+		' ' if unicodedata.category(ch) == 'Cc' else ch
+		for ch in text
+		if unicodedata.category(ch) != 'Cf'
+	)
+
+
 def get_impulse_hook(tool):
 	"""Return the impulse hook of a LangChain tool, or None if it carries none."""
 	tool_action = _tool_action(tool)
@@ -510,7 +676,7 @@ def _select_hook_kwargs(hook, tool_args: dict) -> dict:
 	Tool arguments come from a model, so they can be incomplete or carry keys the
 	hook never asked about. Filtering here keeps hooks free of defensive noise.
 	Shared by all hooks: impulse radius, :func:`destructive_if`,
-	:func:`reversibility` and :func:`item_count`.
+	:func:`reversibility`, :func:`item_count` and :func:`confirmation_display`.
 	"""
 	try:
 		parameters = inspect.signature(hook).parameters

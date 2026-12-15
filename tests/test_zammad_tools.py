@@ -24,6 +24,7 @@ from ex_app.lib.all_tools.lib.impulse import (  # noqa: E402
 	classify_item_count,
 	classify_reversibility,
 	classify_tool_call,
+	describe_tool_call,
 	is_always_confirmed,
 )
 
@@ -178,7 +179,7 @@ def test_ticket_is_read_page_by_page():
 
 
 def _note(**args):
-	return {'ticket_title': 'Desktop client does not sync', 'ticket_number': '30001', 'ticket': f'{ZAMMAD}/#ticket/zoom/1',
+	return {'ticket_number': '30001', 'ticket': f'{ZAMMAD}/#ticket/zoom/1',
 		'text': 'Summary\n- proxy issue', **args}
 
 
@@ -243,11 +244,20 @@ def test_only_notes_with_the_footer_block_count_as_assistant_notes():
 	])
 
 
-def test_note_arguments_put_the_ticket_title_first():
-	# the confirmation dialog shows the first three arguments, so the user sees which ticket gets the note
+def test_note_is_confirmed_under_the_tickets_title_and_number():
 	nc = _FakeNextcloudApp()
 	tools = asyncio.run(_tools(nc))
-	assert list(tools['add_zammad_internal_note'].args)[:3] == ['ticket_title', 'ticket_number', 'ticket']
+	labels = asyncio.run(describe_tool_call(tools['add_zammad_internal_note'], _note()))
+	assert labels == {'ticket': 'Desktop client does not sync', 'ticket_number': '30001'}, labels
+	assert list(labels) == ['ticket', 'ticket_number'], labels
+	# read from Zammad, so nothing is written to the ticket while asking
+	assert [call[0] for call in nc.calls] == ['GET'], nc.calls
+
+
+def test_note_on_a_ticket_zammad_does_not_show_gives_no_label():
+	nc = _FakeNextcloudApp(fail=(404, {'error': 'not_found', 'message': 'Ticket not found'}))
+	tools = asyncio.run(_tools(nc))
+	assert asyncio.run(describe_tool_call(tools['add_zammad_internal_note'], _note())) is None
 
 
 def test_note_tool_only_with_the_notes_route():
@@ -265,7 +275,7 @@ def test_classification():
 		classification = asyncio.run(_classify(tools[name], {}, policy))
 		assert classification.radius == ImpulseRadius.SELF, name
 		assert not policy.needs_confirmation([classification]), name
-	note = asyncio.run(_classify(tools['add_zammad_internal_note'], {'ticket_title': 't', 'ticket_number': '1', 'ticket': '1', 'text': 'x'}, policy))
+	note = asyncio.run(_classify(tools['add_zammad_internal_note'], {'ticket_number': '1', 'ticket': '1', 'text': 'x'}, policy))
 	assert note.radius == ImpulseRadius.GROUP
 	assert note.reversibility == Reversibility.IRREVERSIBLE
 	assert note.item_count == 1
