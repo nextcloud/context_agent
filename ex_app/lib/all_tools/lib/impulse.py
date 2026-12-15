@@ -273,8 +273,11 @@ def destructive_if(hook):
 	return decorator
 
 
-async def classify_destructive(tool, tool_args: dict) -> bool:
-	"""Whether this call deletes or overwrites something."""
+async def classify_destructive(tool, tool_args: dict, *, failed: set[str] | None = None) -> bool:
+	"""Whether this call deletes or overwrites something.
+
+	A hook that fails adds 'destructive' to ``failed``.
+	"""
 	tool_action = _tool_action(tool)
 	if tool_action is None:
 		return False
@@ -285,6 +288,8 @@ async def classify_destructive(tool, tool_args: dict) -> bool:
 		return bool(await _run_hook(marker, tool_args))
 	except Exception as e:  # noqa: BLE001 - a hook must never break a tool call
 		print(f"Destructiveness hook for '{getattr(tool, 'name', tool)}' failed ({e!r}), assuming it destroys something")
+		if failed is not None:
+			failed.add('destructive')
 		return True
 
 
@@ -426,8 +431,8 @@ async def _run_hook(hook, tool_args: dict, extra: dict | None = None):
 	return result
 
 
-async def classify_reversibility(tool, tool_args: dict) -> Reversibility:
-	"""How far this call can be taken back."""
+async def classify_reversibility(tool, tool_args: dict, *, failed: set[str] | None = None) -> Reversibility:
+	"""How far this call can be taken back. A hook that fails adds 'reversibility' to ``failed``."""
 	tool_action = _tool_action(tool)
 	marker = getattr(tool_action, _REVERSIBILITY_ATTR, None) if tool_action is not None else None
 	if marker is None:
@@ -439,12 +444,14 @@ async def classify_reversibility(tool, tool_args: dict) -> Reversibility:
 		return parse_reversibility(await _run_hook(marker, tool_args))
 	except Exception as e:  # noqa: BLE001 - a hook must never break a tool call
 		print(f"Reversibility hook for '{getattr(tool, 'name', tool)}' failed ({e!r}), assuming {DEFAULT_REVERSIBILITY.name}")
+		if failed is not None:
+			failed.add('reversibility')
 		return DEFAULT_REVERSIBILITY
 
 
-async def classify_item_count(tool, tool_args: dict, count_limit: int) -> int | None:
+async def classify_item_count(tool, tool_args: dict, count_limit: int, *, failed: set[str] | None = None) -> int | None:
 	"""How many items this call touches, no higher than ``count_limit``, or None
-	when nobody can say.
+	when nobody can say. A hook that fails adds 'item_count' to ``failed``.
 	"""
 	tool_action = _tool_action(tool)
 	marker = getattr(tool_action, _ITEM_COUNT_ATTR, None) if tool_action is not None else None
@@ -458,6 +465,8 @@ async def classify_item_count(tool, tool_args: dict, count_limit: int) -> int | 
 		return min(max(int(count), 0), count_limit)
 	except Exception as e:  # noqa: BLE001 - a hook must never break a tool call
 		print(f"Item count hook for '{getattr(tool, 'name', tool)}' failed ({e!r}), assuming it is unknown")
+		if failed is not None:
+			failed.add('item_count')
 		return None
 
 
@@ -516,8 +525,12 @@ def _select_hook_kwargs(hook, tool_args: dict) -> dict:
 	return {k: v for k, v in tool_args.items() if k in accepted}
 
 
-async def classify_tool_call(tool, tool_args: dict) -> ImpulseRadius:
-	"""Run a tool's impulse hook over the arguments it is about to be called with."""
+async def classify_tool_call(tool, tool_args: dict, *, failed: set[str] | None = None) -> ImpulseRadius:
+	"""Run a tool's impulse hook over the arguments it is about to be called with.
+
+	A hook that fails adds 'impulse_radius' to ``failed``. A tool without a hook is
+	not a failure: nobody declared its reach, but nothing went wrong finding it out.
+	"""
 	hook = get_impulse_hook(tool)
 	if hook is None:
 		print(f"No impulse hook on tool '{getattr(tool, 'name', tool)}', assuming {DEFAULT_IMPULSE_RADIUS.name}")
@@ -526,6 +539,8 @@ async def classify_tool_call(tool, tool_args: dict) -> ImpulseRadius:
 		return parse_impulse_radius(await _run_hook(hook, tool_args))
 	except Exception as e:  # noqa: BLE001 - a hook must never break a tool call
 		print(f"Impulse hook for '{getattr(tool, 'name', tool)}' failed ({e!r}), assuming {DEFAULT_IMPULSE_RADIUS.name}")
+		if failed is not None:
+			failed.add('impulse_radius')
 		return DEFAULT_IMPULSE_RADIUS
 
 
@@ -594,6 +609,10 @@ class CallClassification:
 	always: bool = False
 	allowed: bool = False
 	"""Vouched for by the admin with :func:`always_allow`: no gate looks at it."""
+	unchecked: frozenset[str] = frozenset()
+	"""The dimensions whose hook failed, e.g. because the server was busy, and that
+	hold the worst case instead of an answer: 'impulse_radius', 'destructive',
+	'reversibility' or 'item_count'."""
 
 
 # What an always allowed call is recorded as; its hooks are never run.
