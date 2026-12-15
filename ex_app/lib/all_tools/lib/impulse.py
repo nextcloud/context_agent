@@ -609,7 +609,8 @@ async def describe_tool_call(tool, tool_args: dict) -> dict[str, str | list[str]
 	if label is None:
 		return None
 	if not isinstance(label, dict):
-		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' returned {label!r} rather than a map of labels; showing it without a label")
+		# Only the type: the value names items, and item names do not belong in the log.
+		print(f"Confirmation label hook for '{getattr(tool, 'name', tool)}' returned a {type(label).__name__} rather than a map of labels; showing it without a label")
 		return None
 	unknown = sorted(str(name) for name in label if name not in LABEL_FIELDS)
 	if unknown:
