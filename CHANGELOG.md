@@ -8,6 +8,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [2.13.0] - 2026-12-16
+
+### Added
+* feat(impulse): Let tools label and highlight what the user confirms, e.g. the recipient of an email or the card being changed
+* feat(impulse): Report which checks of a call could not be made
+* feat(tools): Add Zammad ticket tools, offered only to connected users
+* feat(calendar): Find events created or changed after a point in time
+* feat(mail): Filter list_mails by received time
+* feat(talk): Filter list_messages_in_conversation by time
+* feat(talk): Tell the model who a message is addressed to
+* feat(deck): Filter list_board_cards by modification time and list_card_comments by creation time
+* feat(assignments): Show and rename the title of Scheduled Tasks
+* feat(assignments): Pass originating TaskProcessing taskId to assignment creation endpoint
+
+### Fixed
+* fix: Share one Nextcloud client per user instead of leaking one per request
+* fix(agency): Stop repeating calls that were denied or keep failing
+* fix(agency): Let the model explain a stopped run in the user's language
+* fix(context): Keep shortened JSON results valid and shorten lists at any depth
+* fix(files): Return the text of PDF and office documents in get_file_content
+* fix(files): Escape file paths in all DAV requests
+* fix(mail): Page list_mails with since or before and report truncation
+* fix(talk): Page by message id in list_messages_in_conversation
+* fix(deck): Let the agent set the start date of a card
+* fix(deck): Read boards shared with federated users as external
+* fix(deck): List archived cards that have no labels or assignees
+* fix(tools): Fix dispatching the slideprepper deck task and label its links by format
+* fix(mcp): Register schema-driven dynamic tools
+
 ## [2.12.0] - 2026-11-26
 
 ### Added
