@@ -19,7 +19,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 # The packages that make up the token format
-PACKAGES="langgraph langgraph-checkpoint langgraph-prebuilt langgraph-sdk langchain-core langsmith ormsgpack msgpack pydantic pydantic-core typing-extensions"
+PACKAGES="niquests langgraph langgraph-checkpoint langgraph-prebuilt langgraph-sdk langchain-core langsmith ormsgpack msgpack pydantic pydantic-core typing-extensions"
 
 tags=("$@")
 if [ ${#tags[@]} -eq 0 ]; then

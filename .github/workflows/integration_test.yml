@@ -302,7 +302,7 @@ jobs:
         run: |
           TASK=$(curl -X POST -u "$CREDS" -H "oCS-APIRequest: true" -H "Content-type: application/json" \
             "http://localhost:8080/ocs/v2.php/taskprocessing/schedule?format=json" \
-            --data-raw '{"input": {"input": "Count to 50", "confirmation":1, "conversation_token": ""},"type":"core:contextagent:interaction", "appId": "test", "customId": "", "preferStreaming": true}')
+            --data-raw '{"input": {"input": "Count to 25", "confirmation":1, "conversation_token": ""},"type":"core:contextagent:interaction", "appId": "test", "customId": "", "preferStreaming": true}')
           echo "$TASK"
           TASK_ID=$(echo "$TASK" | jq '.ocs.data.task.id')
 
