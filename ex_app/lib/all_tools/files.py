@@ -21,17 +21,23 @@ from ex_app.lib.all_tools.lib.impulse import (
 )
 from ex_app.lib.all_tools.lib.files import (
 	MAX_FILE_SIZE,
+	chunks_of,
 	count_file_tree,
 	find_text_in_file as find_text_in_file_at_path,
 	format_fs_node,
+	format_lines,
 	get_file_content_from_int_link,
 	get_file_id_by_path as resolve_file_id_by_path,
 	get_file_id_from_file_url,
 	is_parseable,
 	parse_file_text,
+	read_part,
 	trash_enabled,
 )
 from ex_app.lib.all_tools.lib.session import nc_dav_request
+
+# The way on when a file is too large to read whole
+READ_A_PART = 'Read a part of it with from_line and to_line, or find lines in it with find_text_in_file.'
 
 
 def _validate_path(path: str) -> str:
@@ -114,18 +120,56 @@ async def get_tools(nc: AsyncNextcloudApp):
 			count += await count_file_tree(nc, _validate_path(destination_path), count_limit - count)
 		return count
 
+	async def _file_lines(file_path: str, from_line: int | None, to_line: int | None) -> str:
+		"""Lines of a file, downloaded only as far as they go."""
+		from_line = 1 if from_line is None else from_line
+		if from_line == 0 or (to_line is not None and (from_line < 0 or to_line < from_line)):
+			return (
+				f'Invalid line range {from_line} to {to_line}: lines are counted from 1, or from -1 for the last line; '
+				'to_line cannot be before from_line and goes only with a from_line from 1'
+			)
+		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
+		response = await nc_dav_request(nc, 'GET', _dav_file_url(nc, user_id, file_path), headers={
+			"Content-Type": "application/json",
+		}, stream=True)
+		try:
+			response.raise_for_status()
+			parseable = is_parseable(response.headers.get('Content-Type', ''))
+			if not parseable:
+				chunks = await response.iter_content(chunk_size=65536)
+				part, from_line, last_line, more = await read_part(chunks, from_line, to_line)
+				text = part.decode(response.encoding or 'utf-8', errors='replace')
+		except RuntimeError as e:
+			return f'Failed to read the file: {e}'
+		finally:
+			await response.close()
+
+		if parseable:
+			try:
+				text = await parse_file_text(nc, file_path=file_path)
+				part, from_line, last_line, more = await read_part(chunks_of(text.encode('utf-8')), from_line, to_line)
+			except RuntimeError as e:
+				return f'Failed to read the file: {e}'
+			text = part.decode('utf-8', errors='replace')
+		return format_lines(file_path, from_line, text, last_line, more)
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def get_file_content(file_path: str):
+	async def get_file_content(file_path: str, from_line: int | None = None, to_line: int | None = None):
 		"""
 		Get the content of a nextcloud-internal file of the current user.
 		For PDF and office documents (docx, doc, odt, rtf) it returns the text in them.
+		For a file too large to read whole, read a part by line numbers, e.g. around those find_text_in_file gives.
 		:param file_path: the path of the file
-		:return: the content of the file
+		:param from_line: the first line to read, counted from 1; -3 for the last 3 lines. Default = the whole file
+		:param to_line: the last line to read, included. Default = up to the end
+		:return: the content of the file; for a part, its lines and whether the file goes on
 		"""
 
 		_validate_path(file_path)
+		if from_line is not None or to_line is not None:
+			return await _file_lines(file_path, from_line, to_line)
 		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))["id"]
 
 		# Streamed, so the body is only read for a text file within the limit
@@ -138,13 +182,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 			if not parseable:
 				length = response.headers.get('Content-Length', '')
 				if length.isdigit() and int(length) > MAX_FILE_SIZE:
-					return f'Failed to read the file: it is too large to download at {length} bytes, the limit is {MAX_FILE_SIZE} bytes'
+					return (
+						f'Failed to read the file: it is too large to download at {length} bytes, '
+						f'the limit is {MAX_FILE_SIZE} bytes. {READ_A_PART}'
+					)
 				# Without a Content-Length the size is only known while reading
 				content = b''
 				async for chunk in await response.iter_content(chunk_size=8192):
 					content += chunk
 					if len(content) > MAX_FILE_SIZE:
-						return f'Failed to read the file: it is too large to download, the limit is {MAX_FILE_SIZE} bytes'
+						return (
+							f'Failed to read the file: it is too large to download, '
+							f'the limit is {MAX_FILE_SIZE} bytes. {READ_A_PART}'
+						)
 				# Nextcloud sends text files with charset=UTF-8, other files have none
 				text = content.decode(response.encoding or 'utf-8', errors='replace')
 		finally:
@@ -157,7 +207,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 				return f'Failed to read the file: {e}'
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
-			return f'Failed to read the file: its text is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes'
+			return (
+				f'Failed to read the file: its text is too large to return at {size} bytes, '
+				f'the limit is {MAX_FILE_SIZE} bytes. {READ_A_PART}'
+			)
 		return text
 
 	@tool
@@ -202,6 +255,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Find a text in one file, also in PDF and office documents, and get only the matching lines.
 		Use it for files too large for get_file_content, or to find something without reading the whole file.
+		To see more around a match, read those lines with get_file_content from_line and to_line.
 		Ignores case; no wildcards or regular expressions.
 		:param file_path: the path of the file
 		:param text: the exact text to find, on one line, at least 2 characters
@@ -210,7 +264,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 
 		_validate_path(file_path)
-		return await find_text_in_file_at_path(nc, file_path, text, max(0, min(3, context_lines)))
+		result = await find_text_in_file_at_path(nc, file_path, text, max(0, min(3, context_lines)))
+		if context_lines > 3 and '\n' in result:
+			result += '\n(at most 3 lines are shown around a match, read more with get_file_content from_line and to_line)'
+		return result
 
 	@tool
 	@impulse(ImpulseRadius.SELF)

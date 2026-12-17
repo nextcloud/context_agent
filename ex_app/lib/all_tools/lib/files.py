@@ -4,7 +4,7 @@ import asyncio
 import re
 import xml.etree.ElementTree as ET
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from urllib.parse import quote, unquote, urlparse
 
 from nc_py_api import AsyncNextcloudApp
@@ -415,6 +415,85 @@ def _lines(text: str) -> Iterator[str]:
 			end = len(text)
 		yield text[start:end].removesuffix('\r')
 		start = end + 1
+
+
+async def chunks_of(data: bytes, size: int = 65536) -> AsyncIterator[bytes]:
+	"""Bytes already in memory, in the chunks a download comes in."""
+	for start in range(0, len(data), size):
+		yield data[start:start + size]
+
+
+async def _has_more(chunks: AsyncIterator[bytes]) -> bool:
+	async for chunk in chunks:
+		if chunk:
+			return True
+	return False
+
+
+async def read_lines(chunks: AsyncIterator[bytes], from_line: int, to_line: int | None) -> tuple[bytes, int, bool]:
+	"""Lines from_line to to_line of a file, counted from 1 and both included, read as it streams in.
+
+	Lines end at a line feed, so the numbers are those of find_text_in_file. Reading stops after
+	to_line, and the part ends early with its last whole line once it would be larger than
+	MAX_FILE_SIZE. Returns the part, the number of its last line and whether more lines follow;
+	for an empty part the number of lines in the file.
+	"""
+	line = 1
+	part = bytearray()
+	line_start = 0  # where the current line begins in part
+	in_line = False  # whether the current line has begun
+	read = 0
+	async for chunk in chunks:
+		read += len(chunk)
+		if read > SEARCH_MAX_FILE_SIZE:
+			raise RuntimeError(f'only its first {SEARCH_MAX_FILE_SIZE} bytes can be read, up to about line {line}')
+		pos = 0
+		while pos < len(chunk):
+			newline = chunk.find(b'\n', pos)
+			end = len(chunk) if newline == -1 else newline + 1
+			if line >= from_line:
+				part += chunk[pos:end]
+				if len(part) > MAX_FILE_SIZE:
+					if line == from_line:
+						raise RuntimeError(f'line {line} alone is larger than the limit of {MAX_FILE_SIZE} bytes')
+					return bytes(part[:line_start]), line - 1, True
+			pos = end
+			in_line = newline == -1
+			if not in_line:
+				line += 1
+				line_start = len(part)
+				if to_line is not None and line > to_line:
+					return bytes(part), to_line, pos < len(chunk) or await _has_more(chunks)
+	return bytes(part), line if in_line else line - 1, False
+
+
+async def read_part(chunks: AsyncIterator[bytes], from_line: int, to_line: int | None) -> tuple[bytes, int, int, bool]:
+	"""read_lines, where a negative from_line counts from the end, -3 for the last 3 lines.
+
+	Returns the first line too. From the end the whole file is read, so it must be within
+	SEARCH_MAX_FILE_SIZE.
+	"""
+	if from_line > 0:
+		part, last_line, more = await read_lines(chunks, from_line, to_line)
+		return part, from_line, last_line, more
+	data = bytearray()
+	async for chunk in chunks:
+		data += chunk
+		if len(data) > SEARCH_MAX_FILE_SIZE:
+			raise RuntimeError(f'it is too large to count its lines from the end, over {SEARCH_MAX_FILE_SIZE} bytes')
+	lines = data.count(b'\n') + (1 if data and not data.endswith(b'\n') else 0)
+	from_line = max(1, lines + from_line + 1)
+	part, last_line, more = await read_lines(chunks_of(data), from_line, None)
+	return part, from_line, last_line, more
+
+
+def format_lines(file_path: str, from_line: int, text: str, last_line: int, more: bool) -> str:
+	"""What read_lines found, for the model."""
+	if not text:
+		return f'The file has only {last_line} lines.' if last_line else 'The file is empty.'
+	after = f'the file goes on, read on from line {last_line + 1}' if more else 'the end of the file'
+	text = text.removesuffix('\n')
+	return f'Lines {from_line} to {last_line} of {file_path}:\n{text}\n({after})'
 
 
 def _matching_lines(text: str, needle: str, context_lines: int) -> tuple[list[str], int]:
