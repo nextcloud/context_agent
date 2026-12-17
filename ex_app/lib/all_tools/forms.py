@@ -6,16 +6,11 @@ from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
-from ex_app.lib.all_tools.lib.scope import scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
 
 
 def _form_scope(form_id):
 	return 'forms', f'form:{int(form_id)}'
-
-
-def _forms_scope():
-	# a new form is only in scope when the whole app is
-	return 'forms', None
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -79,7 +74,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await get_form(form_id)
 
 	@tool
-	@scoped(_forms_scope)
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -95,6 +90,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		# Create the form first
 		form = await nc.ocs('POST', '/ocs/v2.php/apps/forms/api/v3/forms')
 		form_id = form.get('id')
+		await add_created_item(nc, 'forms', f'form:{int(form_id)}')
 
 		# Then update it with the title and description
 		key_value_pairs = {

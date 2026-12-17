@@ -15,7 +15,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -25,11 +25,6 @@ def table_item(table_id) -> tuple[str, str]:
 
 def _table_scope(table_id):
 	return table_item(table_id)
-
-
-def _tables_scope():
-	# a new table is only in scope when the whole app is
-	return 'tables', None
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -152,7 +147,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
-	@scoped(_tables_scope)
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -175,7 +170,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json=payload,
 		)
-		return json.dumps(response.json())
+		table = response.json()
+		if response.status_code < 400 and isinstance(table, dict) and 'id' in table:
+			await add_created_item(nc, *table_item(table['id']))
+		return json.dumps(table)
 
 	@tool
 	@scoped(_table_scope)

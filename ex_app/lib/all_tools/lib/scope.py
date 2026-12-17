@@ -26,6 +26,7 @@ SCOPE_CACHE_TTL = 60
 
 AGENT_URL = '/ocs/v2.php/apps/assistant/api/v1/agent'
 SCOPE_URL = '/ocs/v2.php/apps/assistant/api/v1/scope'
+CREATED_ITEMS_URL = '/ocs/v2.php/apps/assistant/api/v1/agent/created-items'
 
 # The app each tool module belongs to, for tools that do not declare their items.
 # None: the module touches nothing the scope limits (the web, the agent's own memories).
@@ -255,6 +256,21 @@ async def find_out_of_scope(nc: AsyncNextcloudApp, tool, tool_args: dict, module
 	agent_id = await get_agent_id(nc)
 	return [(app, item_id) for app, item_id in items if not await is_in_scope(nc, agent_id, app, item_id)]
 
+
+async def add_created_item(nc: AsyncNextcloudApp, app: str, item_id: str) -> None:
+	"""Put an item a tool just created into the user's scope, so the agent can go on using it.
+
+	Only called by the code of the create tools with the ID the app answered with, never
+	on the model's word. The item exists either way, so a failure here only costs the agent
+	a request for access later.
+	"""
+	if not await is_scope_supported(nc):
+		return
+	try:
+		await nc.ocs('POST', CREATED_ITEMS_URL, json={'app': app, 'itemId': item_id})
+	except Exception as e:  # noqa: BLE001 - the item was created, this only saves a later question
+		print(f'Could not add the new item {item_id} of {app} to the scope: {e!r}')
+	forget_scope(await nc.user)
 
 
 async def filter_files_in_scope(nc: AsyncNextcloudApp, paths: list[str]) -> set[str]:

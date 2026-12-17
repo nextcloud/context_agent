@@ -169,8 +169,24 @@ def test_deck_cards_are_checked_by_their_board():
 	nc = deck_fakes._FakeAsyncNc(deck_fakes._board())
 	assert _items(deck, nc, 'add_card', board_id=5, stack_id=1, title='x') == [('deck', 'board:5')]
 	assert _items(deck, nc, 'list_boards') == []
-	# a new board needs the whole app
-	assert _items(deck, nc, 'create_board', title='x') == [('deck', None)]
+	# a new board touches nothing the user has, it enters the scope once created
+	assert _items(deck, nc, 'create_board', title='x') == []
+
+
+def test_a_new_board_is_added_to_the_scope():
+	class CreatingAdapter(deck_fakes._FakeAdapter):
+		async def request(self, method, url, headers=None, json=None):
+			if method == 'POST' and url.endswith('/boards'):
+				return deck_fakes._FakeResponse({'id': 12, 'title': json['title']})
+			return await super().request(method, url, headers=headers, json=json)
+
+	nc = deck_fakes._FakeAsyncNc(deck_fakes._board())
+	nc._session.adapter = CreatingAdapter(nc)
+	added = AsyncMock()
+	with patch.object(deck, 'add_created_item', added):
+		tools = {t.name: t for t in asyncio.run(deck.get_tools(nc))}
+		asyncio.run(tools['create_board'].coroutine(title='Sprint 13'))
+	added.assert_awaited_once_with(nc, 'deck', 'board:12')
 
 
 def test_deck_comments_are_checked_by_the_board_of_their_card():
@@ -188,7 +204,7 @@ def test_talk_conversations_are_checked_by_their_token():
 		('spreed', 'conversation:abc123'), ('files', 'path:/A/x.md'),
 	]
 	assert _items(talk, nc, 'list_talk_conversations') == []
-	assert _items(talk, nc, 'create_public_conversation', conversation_name='New') == [('spreed', None)]
+	assert _items(talk, nc, 'create_public_conversation', conversation_name='New') == []
 
 
 CALENDARS_PROPFIND = '''<?xml version="1.0"?>
@@ -293,7 +309,7 @@ def test_table_rows_and_columns_are_checked_by_their_table():
 	assert items('update_row', row_id=42, data='{}') == [('tables', 'table:2')]
 	assert items('delete_column', column_id=7) == [('tables', 'table:1')]
 	assert items('list_tables') == []
-	assert items('create_table', title='x') == [('tables', None)]
+	assert items('create_table', title='x') == []
 
 
 def test_images_are_checked_the_way_the_tool_reads_them():

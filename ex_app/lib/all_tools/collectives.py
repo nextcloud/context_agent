@@ -18,7 +18,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 # Nextcloud Circles member types (same values as in circles.py)
@@ -62,11 +62,6 @@ def _strip_ai_disclaimer(markdown: str) -> str:
 
 def _collective_scope(collective_id):
 	return 'collectives', f'collective:{int(collective_id)}'
-
-
-def _collectives_scope():
-	# a new collective is only in scope when the whole app is
-	return 'collectives', None
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -211,7 +206,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('GET', '/ocs/v2.php/apps/collectives/api/v1.0/collectives'))
 
 	@tool
-	@scoped(_collectives_scope)
+	@unscoped
 	@impulse(new_collective_radius)
 	# Trashing it again undoes the collective itself.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -230,7 +225,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 		payload = {'name': name}
 		if emoji:
 			payload['emoji'] = emoji
-		return json.dumps(await nc.ocs('POST', '/ocs/v2.php/apps/collectives/api/v1.0/collectives', json=payload))
+		result = await nc.ocs('POST', '/ocs/v2.php/apps/collectives/api/v1.0/collectives', json=payload)
+		collective = result.get('collective', result) if isinstance(result, dict) else {}
+		if 'id' in collective:
+			await add_created_item(nc, 'collectives', f'collective:{int(collective["id"])}')
+		return json.dumps(result)
 
 	@tool
 	@scoped(_collective_scope)

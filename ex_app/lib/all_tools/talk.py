@@ -21,7 +21,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import file_path_item, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, file_path_item, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
@@ -150,11 +150,6 @@ async def _messages_between(
 	return messages, last_known
 
 
-def _talk_scope():
-	# a new conversation is only in scope when the whole app is
-	return 'spreed', None
-
-
 async def get_tools(nc: AsyncNextcloudApp):
 
 	async def conversation_radius(conversation_name=None):
@@ -245,7 +240,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		} for conv in conversations])
 
 	@tool
-	@scoped(_talk_scope)
+	@unscoped
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -256,6 +251,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:return: The URL of the new conversation
 		"""
 		conversation = await nc.talk.create_conversation(ConversationType.PUBLIC, room_name=conversation_name)
+		await add_created_item(nc, 'spreed', f'conversation:{conversation.token}')
 		return f"{nc.app_cfg.endpoint}/index.php/call/{conversation.token}"
 
 	@tool

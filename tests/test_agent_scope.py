@@ -17,6 +17,7 @@ from langchain_core.tools import tool  # noqa: E402
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, get_impulse_hook, highlighted_arguments, impulse  # noqa: E402
 from ex_app.lib.all_tools.lib.scope import (  # noqa: E402
 	OutOfScopeError,
+	add_created_item,
 	ScopeCheckError,
 	add_scope_check,
 	filter_files_in_scope,
@@ -307,7 +308,36 @@ def test_all_files_are_listed_when_the_assistant_keeps_no_scope():
 	assert run(filter_files_in_scope(nc, ['Other/notes.md'])) == {'Other/notes.md'}
 
 
+def test_a_created_item_is_sent_to_the_assistant():
+	nc = FakeNextcloud(user='mia')
+	sent = []
+	original = nc.ocs
 
+	async def ocs(method, url, **kwargs):
+		if url.endswith('/agent/created-items'):
+			sent.append((method, kwargs.get('json')))
+			return {'added': True}
+		return await original(method, url, **kwargs)
+
+	nc.ocs = ocs
+	run(add_created_item(nc, 'deck', 'board:12'))
+	assert sent == [('POST', {'app': 'deck', 'itemId': 'board:12'})]
+
+
+def test_a_created_item_is_not_sent_without_a_scope():
+	nc = FakeNextcloud(user='nico', supported=False)
+	run(add_created_item(nc, 'deck', 'board:12'))
+	assert nc.requests == []
+
+
+def test_a_failing_registration_does_not_fail_the_creation():
+	nc = FakeNextcloud(user='olga')
+
+	async def ocs(method, url, **kwargs):
+		raise RuntimeError('500')
+
+	nc.ocs = ocs
+	run(add_created_item(nc, 'deck', 'board:12'))
 
 
 

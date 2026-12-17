@@ -24,7 +24,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.all_tools.lib.users import display_name
@@ -109,11 +109,6 @@ def board_item(board_id) -> tuple[str, str]:
 
 def _board_scope(board_id):
 	return board_item(board_id)
-
-
-def _deck_scope():
-	# a new board is only in scope when the whole app is
-	return 'deck', None
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -398,7 +393,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await list_live_boards('?details=true'))
 
 	@tool
-	@scoped(_deck_scope)
+	@unscoped
 	# A new board is shared with nobody yet.
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
@@ -413,10 +408,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 		color = color.lstrip('#')
 		if len(color) != 6 or any(c not in '0123456789abcdefABCDEF' for c in color):
 			raise ValueError(f'The color {color!r} is not a six-digit hex code')
-		return json.dumps(await deck_request('POST', '/boards', {
+		board = await deck_request('POST', '/boards', {
 			'title': title,
 			'color': color,
-		}))
+		})
+		await add_created_item(nc, *board_item(board['id']))
+		return json.dumps(board)
 
 	@tool
 	@scoped(_board_scope)
