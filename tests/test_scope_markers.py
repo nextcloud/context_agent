@@ -14,7 +14,7 @@ import asyncio
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(TESTS_DIR))
@@ -23,12 +23,13 @@ sys.path.insert(0, TESTS_DIR)
 import test_deck_board_radius as deck_fakes  # noqa: E402
 import test_tool_classification_markers as markers  # noqa: E402
 
-from ex_app.lib.all_tools import deck, files, talk  # noqa: E402
+from ex_app.lib.all_tools import calendar, calendar_advanced_search, deck, files, mail, talk  # noqa: E402
+from ex_app.lib.all_tools.lib.calendar_search import CalendarCollection  # noqa: E402
 from ex_app.lib.all_tools.lib.impulse import _tool_action  # noqa: E402
-from ex_app.lib.all_tools.lib.scope import _SCOPE_HOOK_ATTR, _UNSCOPED_ATTR, get_scope_items  # noqa: E402
+from ex_app.lib.all_tools.lib.scope import _SCOPE_HOOK_ATTR, _UNSCOPED_ATTR, ScopeCheckError, get_scope_items  # noqa: E402
 
 # Modules whose tools are checked item by item; the others are checked by their app
-SCOPED_MODULES = {'files', 'deck', 'talk'}
+SCOPED_MODULES = {'files', 'deck', 'talk', 'calendar', 'calendar_advanced_search', 'mail'}
 
 
 def _undeclared(tool):
@@ -168,6 +169,84 @@ def test_talk_conversations_are_checked_by_their_token():
 	]
 	assert _items(talk, nc, 'list_talk_conversations') == []
 	assert _items(talk, nc, 'create_public_conversation', conversation_name='New') == [('spreed', None)]
+
+
+CALENDARS_PROPFIND = '''<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+	<d:response><d:href>/remote.php/dav/calendars/alice/</d:href><d:propstat><d:prop/></d:propstat></d:response>
+	<d:response><d:href>/remote.php/dav/calendars/alice/personal/</d:href>
+		<d:propstat><d:prop><d:displayname>Personal</d:displayname></d:prop></d:propstat></d:response>
+	<d:response><d:href>/remote.php/dav/calendars/alice/team%20plans/</d:href>
+		<d:propstat><d:prop><d:displayname>Team plans</d:displayname></d:prop></d:propstat></d:response>
+</d:multistatus>'''
+
+
+def _calendar_items(tool_name, **args):
+	async def propfind(*_args, **_kwargs):
+		return SimpleNamespace(text=CALENDARS_PROPFIND)
+
+	nc = markers._FakeNextcloudApp()
+	nc.app_cfg = SimpleNamespace(endpoint='http://nc.test')
+	# calendar opens a synchronous client for CalDAV, which needs a configured app
+	with patch('ex_app.lib.nc_clients.NextcloudApp', MagicMock), patch.object(calendar, 'nc_dav_request', propfind):
+		return _items(calendar, nc, tool_name, **args)
+
+
+def test_calendars_are_checked_by_their_uri():
+	assert _calendar_items('add_task', calendar_name='Team plans', title='x', description='y') == [
+		('calendar', 'calendar:team plans'),
+	]
+	assert _calendar_items('list_calendars') == []
+
+
+def test_tasks_of_all_calendars_need_the_whole_app():
+	assert _calendar_items('list_tasks') == [('calendar', None)]
+	assert _calendar_items('find_free_time_slot_in_calendar', participants=['bob']) == [('calendar', None)]
+
+
+def test_calendar_search_is_checked_by_the_calendars_it_searches():
+	calendars = [
+		CalendarCollection('Personal', '/remote.php/dav/calendars/alice/personal/'),
+		CalendarCollection('Team plans', '/remote.php/dav/calendars/alice/team%20plans/'),
+	]
+	nc = markers._FakeNextcloudApp()
+	with patch.object(calendar_advanced_search, '_list_event_calendars', AsyncMock(return_value=(calendars, 0))):
+		# matched like the search matches them, names it does not know are not searched
+		assert _items(calendar_advanced_search, nc, 'search_calendar_events', range_start='2026-01-01T00:00:00Z',
+		              range_end='2026-02-01T00:00:00Z', calendar_names=['personal', 'Nope']) == [
+			('calendar', 'calendar:personal'),
+		]
+		assert _items(calendar_advanced_search, nc, 'search_calendar_events', range_start='2026-01-01T00:00:00Z',
+		              range_end='2026-02-01T00:00:00Z') == [('calendar', None)]
+
+
+class _FakeMail(markers._FakeNextcloudApp):
+	async def ocs(self, method, path, **kwargs):
+		if path.endswith('/account/list'):
+			return [{'id': 1}, {'id': 2}]
+		if path.endswith('/ocs/mailboxes'):
+			return [{'databaseId': 10 * kwargs['json']['accountId'] + 1}]
+		if '/message/' in path:
+			return {'accountId': 2}
+		return await super().ocs(method, path, **kwargs)
+
+
+def test_mail_is_checked_by_its_account():
+	nc = _FakeMail()
+	assert _items(mail, nc, 'send_email', subject='s', body='b', account_id=1, from_email='a@x', to_emails=['b@x']) == [
+		('mail', 'account:1'),
+	]
+	assert _items(mail, nc, 'list_mails', folder_id=21) == [('mail', 'account:2')]
+	assert _items(mail, nc, 'get_mail', message_id=5) == [('mail', 'account:2')]
+	assert _items(mail, nc, 'get_mail_folder_list', account_id=1) == []
+
+
+def test_an_unknown_mail_folder_is_never_in_scope():
+	try:
+		_items(mail, _FakeMail(), 'list_mails', folder_id=99)
+	except ScopeCheckError:
+		return
+	raise AssertionError('a folder of no account must not be let through')
 
 
 if __name__ == '__main__':
