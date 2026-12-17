@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import asyncio
 import re
 import xml.etree.ElementTree as ET
+from collections import deque
+from collections.abc import Iterator
 from urllib.parse import quote, unquote, urlparse
 
 from nc_py_api import AsyncNextcloudApp
@@ -27,6 +30,15 @@ PARSEABLE_MIMETYPES = frozenset((
 	'text/rtf',
 ))
 PARSE_FILE_URL = '/ocs/v2.php/apps/assistant/api/v1/parse-file'
+
+# Text search in a file: only the matching lines are returned, so the file can be much larger
+SEARCH_MAX_FILE_SIZE = 20_000_000
+SEARCH_MAX_MATCHES = 50
+SEARCH_MAX_LINE_LENGTH = 300
+SEARCH_FILE_TIMEOUT = 60
+SEARCH_MIN_TEXT_LENGTH = 2
+# Without it the model tries every other tool that might read the file
+SEARCH_NO_OTHER_WAY = 'The other tools cannot read it either, so tell the user.'
 
 # Match only against the path of the URL. The path must end with the file ID. Thus a
 # `/f/<digits>` part in the middle of a path or in the query string is not a file link.
@@ -350,3 +362,114 @@ async def trash_enabled(nc: AsyncNextcloudApp) -> bool:
 	"""Whether deleted files end up in a trash bin they can be restored from."""
 	files_capabilities = (await nc.capabilities).get('files') or {}
 	return bool(files_capabilities.get('undelete'))
+
+
+async def _read_searchable_text(nc: AsyncNextcloudApp, node: FsNode) -> str:
+	"""The text of a file to search in. RuntimeError with the reason if it cannot be searched."""
+	if node.is_dir:
+		raise RuntimeError('it is a folder, list its files with get_file_tree and search them one by one')
+	if is_parseable(node.info.mimetype):
+		text = await parse_file_text(nc, file_id=node.info.fileid)
+		if len(text.encode('utf-8')) > SEARCH_MAX_FILE_SIZE:
+			raise RuntimeError(
+				f'its text is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_NO_OTHER_WAY}'
+			)
+	else:
+		text_like = any(t in node.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS)
+		# Nextcloud has no type for some text files, e.g. *.log, so those are checked by their content
+		if not text_like and node.info.mimetype != 'application/octet-stream':
+			raise RuntimeError(f'it is of content type {node.info.mimetype}, which has no text to search')
+		if node.info.content_length > SEARCH_MAX_FILE_SIZE:
+			raise RuntimeError(f'it is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_NO_OTHER_WAY}')
+		content = await AsyncFilesAPI(nc._session).download(node)
+		if text_like:
+			text = content.decode('utf-8', errors='replace')
+		else:
+			try:
+				text = content.decode('utf-8')
+			except UnicodeDecodeError:
+				text = None
+			if text is None or '\0' in text:
+				raise RuntimeError(f'it is of content type {node.info.mimetype} and its content is not text')
+	return text
+
+
+def _shorten_line(line: str, position: int) -> str:
+	"""A line cut to SEARCH_MAX_LINE_LENGTH characters around the position of a match."""
+	if len(line) <= SEARCH_MAX_LINE_LENGTH:
+		return line
+	start = max(0, min(position - SEARCH_MAX_LINE_LENGTH // 3, len(line) - SEARCH_MAX_LINE_LENGTH))
+	end = start + SEARCH_MAX_LINE_LENGTH
+	return ('…' if start > 0 else '') + line[start:end] + ('…' if end < len(line) else '')
+
+
+def _lines(text: str) -> Iterator[str]:
+	"""The lines of a text one at a time.
+
+	As in a text editor they end only at a line feed, so the line numbers are the ones a person sees.
+	"""
+	start = 0
+	while start < len(text):
+		end = text.find('\n', start)
+		if end == -1:
+			end = len(text)
+		yield text[start:end].removesuffix('\r')
+		start = end + 1
+
+
+def _matching_lines(text: str, needle: str, context_lines: int) -> tuple[list[str], int]:
+	"""The output lines for the first SEARCH_MAX_MATCHES matches in a text, and how many matches there are."""
+	output = []
+	count = 0
+	before = deque(maxlen=context_lines)
+	after = 0
+	for number, line in enumerate(_lines(text), 1):
+		position = line.casefold().find(needle)
+		if position != -1:
+			count += 1
+		if position != -1 and count <= SEARCH_MAX_MATCHES:
+			output += [f'{n}- {_shorten_line(previous, 0)}' for n, previous in before]
+			before.clear()
+			output.append(f'{number}: {_shorten_line(line, position)}')
+			after = context_lines
+		elif after:
+			output.append(f"{number}{':' if position != -1 else '-'} {_shorten_line(line, max(position, 0))}")
+			after -= 1
+		elif count < SEARCH_MAX_MATCHES:
+			before.append((number, line))
+	return output, count
+
+
+async def find_text_in_file(nc: AsyncNextcloudApp, file_path: str, text: str, context_lines: int = 1) -> str:
+	"""Find a text in one file, also in a PDF or office document, and describe the matching lines.
+
+	Only the matching lines are returned, so a file much larger than MAX_FILE_SIZE can be searched.
+	"""
+	needle = text.strip().casefold()
+	if len(needle) < SEARCH_MIN_TEXT_LENGTH:
+		raise ValueError(f'The text to find must have at least {SEARCH_MIN_TEXT_LENGTH} characters')
+	if '\n' in needle or '\r' in needle:
+		raise ValueError('The text to find must be on one line')
+	try:
+		node = await AsyncFilesAPI(nc._session).by_path(file_path)
+	except NextcloudException as e:
+		if e.status_code == 404:
+			return f'Not found: {file_path}'
+		raise
+	try:
+		file_text = await asyncio.wait_for(_read_searchable_text(nc, node), SEARCH_FILE_TIMEOUT)
+	except TimeoutError:
+		return (
+			f'Cannot search {file_path}: reading it took longer than {SEARCH_FILE_TIMEOUT} seconds. '
+			+ SEARCH_NO_OTHER_WAY
+		)
+	except (RuntimeError, NextcloudException) as e:
+		return f'Cannot search {file_path}: {e}'
+
+	lines, count = _matching_lines(file_text, needle, context_lines)
+	if not count:
+		return f'No matches in {file_path}.'
+	output = [f'{count} matching lines in {file_path}:', *lines]
+	if count > SEARCH_MAX_MATCHES:
+		output.append(f'(only the first {SEARCH_MAX_MATCHES} are shown, search for a more specific text)')
+	return '\n'.join(output)
