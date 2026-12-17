@@ -21,6 +21,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import file_path_item, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
@@ -149,6 +150,11 @@ async def _messages_between(
 	return messages, last_known
 
 
+def _talk_scope():
+	# a new conversation is only in scope when the whole app is
+	return 'spreed', None
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 
 	async def conversation_radius(conversation_name=None):
@@ -174,6 +180,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 		conversations = await nc.talk.get_user_conversations()
 		conv_map = {conv.display_name: conv for conv in conversations}
 		return conv_map[conversation_name].token
+
+	async def conversation_scope(conversation_name):
+		return 'spreed', f'conversation:{await _get_token(conversation_name)}'
+
+	async def shared_file_scope(conversation_name, file_path):
+		return [await conversation_scope(conversation_name), file_path_item(file_path)]
 
 	async def _get_poll(token: str, poll_id: int) -> dict:
 		return await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/poll/{token}/{poll_id}')
@@ -209,6 +221,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Conversations & Messages (enhanced existing tools) ---
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_talk_conversations():
@@ -232,6 +245,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		} for conv in conversations])
 
 	@tool
+	@scoped(_talk_scope)
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -245,6 +259,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return f"{nc.app_cfg.endpoint}/index.php/call/{conversation.token}"
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
@@ -263,6 +278,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return "Message sent successfully."
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_messages_in_conversation(
@@ -348,6 +364,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Reactions ---
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -366,6 +383,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
@@ -386,6 +404,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_reactions(conversation_name: str, message_id: int, reaction: Optional[str] = None):
@@ -405,6 +424,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Reply to message ---
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
@@ -430,6 +450,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Polls ---
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
@@ -452,6 +473,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_poll(conversation_name: str, poll_id: int):
@@ -465,6 +487,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await _get_poll(token, poll_id))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
@@ -484,6 +507,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
@@ -506,6 +530,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await count_shared_tree(nc, file_path, count_limit)
 
 	@tool
+	@scoped(shared_file_scope)
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(shared_tree_count)
@@ -530,6 +555,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('POST', '/ocs/v2.php/apps/files_sharing/api/v1/shares', json=payload))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_shared_items(conversation_name: str, object_type: str, limit: int = 100):
@@ -551,6 +577,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(conversation_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_shared_items_overview(conversation_name: str, limit: int = 7):

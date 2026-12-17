@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The tools of the apps with container items declare which items a call touches.
+
+A tool without a declaration is not let through item by item: it needs the whole
+app in scope, so a forgotten one only shows up as an access the user cannot give
+for a single board. This checks every tool of those modules has one, and that
+the declarations name the right items.
+
+Run standalone (``python tests/test_scope_markers.py``) or via pytest.
+No network: the clients are fakes.
+"""
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(TESTS_DIR))
+sys.path.insert(0, TESTS_DIR)
+
+import test_deck_board_radius as deck_fakes  # noqa: E402
+import test_tool_classification_markers as markers  # noqa: E402
+
+from ex_app.lib.all_tools import deck, files, talk  # noqa: E402
+from ex_app.lib.all_tools.lib.impulse import _tool_action  # noqa: E402
+from ex_app.lib.all_tools.lib.scope import _SCOPE_HOOK_ATTR, _UNSCOPED_ATTR, get_scope_items  # noqa: E402
+
+# Modules whose tools are checked item by item; the others are checked by their app
+SCOPED_MODULES = {'files', 'deck', 'talk'}
+
+
+def _undeclared(tool):
+	action = _tool_action(tool)
+	return not (getattr(action, _UNSCOPED_ATTR, False) or callable(getattr(action, _SCOPE_HOOK_ATTR, None)))
+
+
+def test_every_tool_of_the_scoped_modules_declares_its_items():
+	built = markers._build_all_tools()
+	undeclared = [
+		f'{module_name}.{tool.name}'
+		for module_name in SCOPED_MODULES
+		for tool in built[module_name]
+		if _undeclared(tool)
+	]
+	assert not undeclared, 'Tools without a scope declaration:\n' + '\n'.join(undeclared)
+
+
+def _items(module, nc, tool_name, **args):
+	tools = {t.name: t for t in asyncio.run(module.get_tools(nc))}
+	return asyncio.run(get_scope_items(tools[tool_name], args, None))
+
+
+def test_files_are_checked_by_their_path():
+	nc = markers._FakeNextcloudApp()
+	assert _items(files, nc, 'get_file_content', file_path='Projects/plan.md') == [('files', 'path:/Projects/plan.md')]
+	# listing works everywhere, it leaves out the files outside the scope itself
+	assert _items(files, nc, 'get_file_tree') == []
+	assert _items(files, nc, 'find_file_by_name', name='plan') == []
+
+
+def _file_tools():
+	return {t.name: t for t in asyncio.run(files.get_tools(markers._FakeNextcloudApp()))}
+
+
+def test_the_file_tree_lists_all_folders_but_only_the_files_in_scope():
+	from unittest.mock import patch
+
+	nodes = [
+		SimpleNamespace(user_path='Projects/', is_dir=True),
+		SimpleNamespace(user_path='Projects/plan.md', is_dir=False),
+		SimpleNamespace(user_path='Other/', is_dir=True),
+		SimpleNamespace(user_path='Other/notes.md', is_dir=False),
+	]
+	tools = _file_tools()
+
+	async def in_scope(_nc, paths):
+		return {path for path in paths if path.startswith('Projects/')}
+
+	with patch.object(files, 'AsyncFilesAPI', lambda _session: SimpleNamespace(listdir=AsyncMock(return_value=nodes))), \
+			patch.object(files, 'filter_files_in_scope', in_scope):
+		listed = asyncio.run(tools['get_file_tree'].coroutine(path='/', depth=2))
+	assert listed == {
+		'entries': ['Projects/', 'Projects/plan.md', 'Other/'],
+		'not_listed': 'Files in these folders are outside your scope and not listed: /Other.'
+			' If the user wants them, call request_access with app "files" and item "path:<folder>".',
+	}
+
+
+def test_the_file_tree_is_a_plain_list_when_nothing_is_left_out():
+	from unittest.mock import patch
+
+	nodes = [SimpleNamespace(user_path='Projects/', is_dir=True), SimpleNamespace(user_path='Projects/plan.md', is_dir=False)]
+	tools = _file_tools()
+
+	async def in_scope(_nc, paths):
+		return set(paths)
+
+	with patch.object(files, 'AsyncFilesAPI', lambda _session: SimpleNamespace(listdir=AsyncMock(return_value=nodes))), \
+			patch.object(files, 'filter_files_in_scope', in_scope):
+		assert asyncio.run(tools['get_file_tree'].coroutine(path='/')) == ['Projects/', 'Projects/plan.md']
+
+
+def test_finding_a_file_by_name_gives_only_its_path():
+	from unittest.mock import patch
+
+	node = SimpleNamespace(user_path='Projects/Sub/x.md', name='x.md', is_dir=False, info=SimpleNamespace(size=12))
+	tools = _file_tools()
+	with patch.object(files, 'AsyncFilesAPI', lambda _session: SimpleNamespace(find=AsyncMock(return_value=[node]))):
+		assert asyncio.run(tools['find_file_by_name'].coroutine(name='x.md')) == ['Projects/Sub/x.md']
+
+def test_wildcards_in_a_searched_name_are_taken_as_typed():
+	from unittest.mock import patch
+
+	# the search treats _ as any character, so it also finds myXfile.md
+	nodes = [
+		SimpleNamespace(user_path='A/my_file.md', name='my_file.md', is_dir=False),
+		SimpleNamespace(user_path='A/myXfile.md', name='myXfile.md', is_dir=False),
+	]
+	tools = _file_tools()
+	with patch.object(files, 'AsyncFilesAPI', lambda _session: SimpleNamespace(find=AsyncMock(return_value=nodes))):
+		assert asyncio.run(tools['find_file_by_name'].coroutine(name='my_file')) == ['A/my_file.md']
+
+
+def test_moving_a_file_needs_the_source_and_the_destination():
+	nc = markers._FakeNextcloudApp()
+	assert _items(files, nc, 'move_file', source_path='/A/x.md', destination_path='/B/x.md') == [
+		('files', 'path:/A/x.md'), ('files', 'path:/B/x.md'),
+	]
+	# a conversion without a destination writes next to its source
+	assert _items(files, nc, 'convert_file', source_path='/A/x.md', target_mime_type='application/pdf') == [
+		('files', 'path:/A/x.md'),
+	]
+
+
+def test_files_reached_by_id_or_link_are_checked_by_their_id():
+	nc = markers._FakeNextcloudApp()
+	assert _items(files, nc, 'get_file_path_by_id', file_id=42) == [('files', 'file:42')]
+	assert _items(files, nc, 'get_file_content_by_file_link', file_url='https://cloud.test/f/42') == [('files', 'file:42')]
+
+
+def test_the_folder_tree_is_always_listed():
+	assert _items(files, markers._FakeNextcloudApp(), 'get_folder_tree', depth=2) == []
+
+
+def test_deck_cards_are_checked_by_their_board():
+	nc = deck_fakes._FakeAsyncNc(deck_fakes._board())
+	assert _items(deck, nc, 'add_card', board_id=5, stack_id=1, title='x') == [('deck', 'board:5')]
+	assert _items(deck, nc, 'list_boards') == []
+	# a new board needs the whole app
+	assert _items(deck, nc, 'create_board', title='x') == [('deck', None)]
+
+
+def test_deck_comments_are_checked_by_the_board_of_their_card():
+	nc = deck_fakes._FakeAsyncNc(deck_fakes._board())
+	assert _items(deck, nc, 'add_card_comment', card_id=10, message='hi') == [('deck', 'board:5')]
+
+
+def test_talk_conversations_are_checked_by_their_token():
+	nc = markers._FakeNextcloudApp()
+	nc.talk.get_user_conversations = AsyncMock(return_value=[SimpleNamespace(display_name='Team sync', token='abc123')])
+	assert _items(talk, nc, 'send_message_to_conversation', conversation_name='Team sync', message='hi') == [
+		('spreed', 'conversation:abc123'),
+	]
+	assert _items(talk, nc, 'share_file_to_conversation', conversation_name='Team sync', file_path='/A/x.md') == [
+		('spreed', 'conversation:abc123'), ('files', 'path:/A/x.md'),
+	]
+	assert _items(talk, nc, 'list_talk_conversations') == []
+	assert _items(talk, nc, 'create_public_conversation', conversation_name='New') == [('spreed', None)]
+
+
+if __name__ == '__main__':
+	for name, fn in list(globals().items()):
+		if name.startswith('test_') and callable(fn):
+			fn()
+			print(f'ok {name}')
