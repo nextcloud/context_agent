@@ -21,15 +21,34 @@ sys.path.insert(0, os.path.dirname(TESTS_DIR))
 sys.path.insert(0, TESTS_DIR)
 
 import test_deck_board_radius as deck_fakes  # noqa: E402
+import test_openapi_tools as openapi_fakes  # noqa: E402
+import test_tables_label as tables_fakes  # noqa: E402
 import test_tool_classification_markers as markers  # noqa: E402
 
-from ex_app.lib.all_tools import calendar, calendar_advanced_search, deck, files, mail, talk  # noqa: E402
+from ex_app.lib.all_tools import (  # noqa: E402
+	calendar,
+	calendar_advanced_search,
+	circles,
+	context_chat,
+	deck,
+	files,
+	image_edit,
+	mail,
+	openapi,
+	search,
+	shares,
+	tables,
+	talk,
+)
 from ex_app.lib.all_tools.lib.calendar_search import CalendarCollection  # noqa: E402
 from ex_app.lib.all_tools.lib.impulse import _tool_action  # noqa: E402
 from ex_app.lib.all_tools.lib.scope import _SCOPE_HOOK_ATTR, _UNSCOPED_ATTR, ScopeCheckError, get_scope_items  # noqa: E402
 
 # Modules whose tools are checked item by item; the others are checked by their app
-SCOPED_MODULES = {'files', 'deck', 'talk', 'calendar', 'calendar_advanced_search', 'mail'}
+SCOPED_MODULES = {
+	'files', 'shares', 'audio2text', 'image_edit', 'context_chat', 'search', 'nextcloud_links',
+	'deck', 'talk', 'calendar', 'calendar_advanced_search', 'mail', 'tables', 'forms', 'collectives',
+}
 
 
 def _undeclared(tool):
@@ -110,6 +129,7 @@ def test_finding_a_file_by_name_gives_only_its_path():
 	tools = _file_tools()
 	with patch.object(files, 'AsyncFilesAPI', lambda _session: SimpleNamespace(find=AsyncMock(return_value=[node]))):
 		assert asyncio.run(tools['find_file_by_name'].coroutine(name='x.md')) == ['Projects/Sub/x.md']
+
 
 def test_wildcards_in_a_searched_name_are_taken_as_typed():
 	from unittest.mock import patch
@@ -247,6 +267,82 @@ def test_an_unknown_mail_folder_is_never_in_scope():
 	except ScopeCheckError:
 		return
 	raise AssertionError('a folder of no account must not be let through')
+
+
+def test_shares_are_checked_by_the_file_they_share():
+	class FakeShares(markers._FakeNextcloudApp):
+		async def ocs(self, method, path, **kwargs):
+			if '/shares/5' in path:
+				return [{'id': 5, 'file_source': 77}]
+			return await super().ocs(method, path, **kwargs)
+
+	nc = FakeShares()
+	assert _items(shares, nc, 'delete_share', share_id=5) == [('files', 'file:77')]
+	assert _items(shares, nc, 'share_with_user', path='/A', share_with='bob') == [('files', 'path:/A')]
+	# the shares of all files
+	assert _items(shares, nc, 'list_shares') == [('files', None)]
+
+
+def test_table_rows_and_columns_are_checked_by_their_table():
+	tools = tables_fakes._tools()
+
+	def items(name, **args):
+		return asyncio.run(get_scope_items(tools[name], args, None))
+
+	assert items('list_rows', table_id=1) == [('tables', 'table:1')]
+	assert items('update_row', row_id=42, data='{}') == [('tables', 'table:2')]
+	assert items('delete_column', column_id=7) == [('tables', 'table:1')]
+	assert items('list_tables') == []
+	assert items('create_table', title='x') == [('tables', None)]
+
+
+def test_images_are_checked_the_way_the_tool_reads_them():
+	nc = markers._FakeNextcloudApp()
+	assert _items(image_edit, nc, 'edit_image', images=['12', 'https://cloud.test/f/13', '/Photos/cat.jpg'], prompt='p') == [
+		('files', 'file:12'), ('files', 'file:13'), ('files', 'path:/Photos/cat.jpg'),
+	]
+
+
+def test_context_chat_is_checked_by_what_it_searches():
+	nc = markers._FakeNextcloudApp()
+	providers = [SimpleNamespace(id='files__default'), SimpleNamespace(id='mail__messages')]
+	with patch.object(context_chat, 'get_context_chat_providers', AsyncMock(return_value=providers)):
+		assert _items(context_chat, nc, 'ask_context_chat', question='q', scope_type='source',
+		              scope_list=['files__default: 12', 'mail__messages: 3']) == [('files', 'file:12'), ('mail', None)]
+		assert _items(context_chat, nc, 'ask_context_chat', question='q', scope_type='provider',
+		              scope_list=['mail__messages']) == [('mail', None)]
+		# without a scope it searches every provider
+		assert _items(context_chat, nc, 'search_context_chat', prompt='q') == [('files', None), ('mail', None)]
+
+
+def test_unified_search_needs_the_whole_app_of_its_provider():
+	class FakeSearch(markers._FakeNextcloudApp):
+		async def ocs(self, method, path, **kwargs):
+			if path == '/ocs/v2.php/search/providers':
+				return [
+					{'id': 'talk-conversations', 'name': 'Talk', 'filters': {}},
+					{'id': 'users', 'name': 'Users', 'filters': {}},
+					{'id': 'some-app', 'name': 'Some app', 'filters': {}},
+				]
+			return await super().ocs(method, path, **kwargs)
+
+	nc = FakeSearch()
+	assert _items(search, nc, 'search_talk-conversations', search_query={'term': 'x'}) == [('spreed', None)]
+	assert _items(search, nc, 'search_users', search_query={'term': 'x'}) == []
+	# a provider nobody mapped is an app of its own
+	assert _items(search, nc, 'search_some-app', search_query={'term': 'x'}) == [('some_app', None)]
+
+
+def test_generated_api_tools_need_the_whole_app_they_call():
+	tool = openapi.make_tool(markers._FakeNextcloudApp(), '', openapi_fakes._operations()['notes_note_get'], 'notes')
+	assert asyncio.run(get_scope_items(tool, {}, 'openapi')) == [('notes', None)]
+
+
+def test_sharing_a_file_with_a_team_needs_the_file_too():
+	nc = markers._FakeNextcloudApp()
+	assert _items(circles, nc, 'share_with_circle', path='/Other/notes.md', circle_id='c1') == [
+		('circles', None), ('files', 'path:/Other/notes.md'),
+	]
 
 
 if __name__ == '__main__':

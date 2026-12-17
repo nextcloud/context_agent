@@ -6,6 +6,7 @@ from pydantic import StrictInt
 
 from ex_app.lib.all_tools.lib.files import get_file_id_by_path, get_file_id_from_file_url, is_an_internal_file_link
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import file_id_item, file_path_item, scoped
 from ex_app.lib.all_tools.lib.task_processing import run_task
 
 TASK_TYPE = 'core:image2image'
@@ -30,8 +31,23 @@ async def _get_file_id(nc: AsyncNextcloudApp, image: str | int) -> int:
 	return await get_file_id_by_path(nc, image)
 
 
+def _images_scope(images):
+	"""Each image, read the way the tool reads it: an ID, a link or a path"""
+	items = []
+	for image in images if isinstance(images, list) else [images]:
+		image = str(image).strip()
+		if image.isascii() and image.isdecimal():
+			items.append(file_id_item(image))
+		elif image.lower().startswith(('http://', 'https://')):
+			items.append(file_id_item(get_file_id_from_file_url(image)))
+		else:
+			items.append(file_path_item(image))
+	return items
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 	@tool
+	@scoped(_images_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	# StrictInt: a plain int would let pydantic turn true/false into the file IDs 1/0

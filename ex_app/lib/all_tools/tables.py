@@ -15,7 +15,21 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
+
+
+def table_item(table_id) -> tuple[str, str]:
+	return 'tables', f'table:{int(table_id)}'
+
+
+def _table_scope(table_id):
+	return table_item(table_id)
+
+
+def _tables_scope():
+	# a new table is only in scope when the whole app is
+	return 'tables', None
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -101,6 +115,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""A row belongs to a table, and reaches whoever that table reaches."""
 		return await table_radius(await row_table_id(row_id))
 
+	async def column_scope(column_id):
+		return table_item(await column_table_id(column_id))
+
+	async def row_scope(row_id):
+		return table_item(await row_table_id(row_id))
+
 	async def table_label(table_id):
 		"""Name the table by what Tables holds under the id, not by a title the model passes."""
 		return {'table': (await find_table(table_id)).get('title')}
@@ -116,6 +136,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Tables ---
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_tables():
@@ -131,6 +152,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(_tables_scope)
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -156,6 +178,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(_table_scope)
 	@impulse(table_radius)
 	@reversibility(table_update_reversibility)
 	@item_count(1)
@@ -185,6 +208,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(_table_scope)
 	@impulse(table_radius)
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -206,6 +230,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Columns ---
 
 	@tool
+	@scoped(_table_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_columns(table_id: int):
@@ -222,6 +247,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(_table_scope)
 	@impulse(table_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -336,6 +362,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(column_scope)
 	@impulse(column_radius)
 	# Tables resets every usergroup flag left out of the request, with no history.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -399,6 +426,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(column_scope)
 	@impulse(column_radius)
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -420,6 +448,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Rows ---
 
 	@tool
+	@scoped(_table_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_rows(table_id: int, limit: Optional[int] = None, offset: Optional[int] = None):
@@ -446,6 +475,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(_table_scope)
 	@impulse(table_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -482,6 +512,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(row_scope)
 	@impulse(row_radius)
 	# The values it overwrites are not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -518,6 +549,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
+	@scoped(row_scope)
 	@impulse(row_radius)
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)

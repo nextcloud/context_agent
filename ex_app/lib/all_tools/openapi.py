@@ -29,6 +29,7 @@ from nc_py_api.ex_app import LogLvl, SettingsForm
 
 from ex_app.lib.all_tools.lib.decorator import timed_memoize
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import scoped
 from ex_app.lib.logger import log
 
 APP_STATUS_SETTING_ID = 'openapi_app_status'
@@ -391,10 +392,12 @@ async def call_operation(nc: AsyncNextcloudApp, origin: str, operation: Operatio
 	return json.dumps(result)
 
 
-def make_tool(nc: AsyncNextcloudApp, origin: str, operation: Operation) -> StructuredTool:
+def make_tool(nc: AsyncNextcloudApp, origin: str, operation: Operation, app_id: str) -> StructuredTool:
 	async def call(**tool_args):
 		return await call_operation(nc, origin, operation, tool_args)
 
+	# an operation can reach anything of its app
+	scoped(lambda: (app_id, None))(call)
 	if operation.method == 'get':
 		read_only(impulse(ImpulseRadius.SELF)(call))
 	return StructuredTool(
@@ -419,7 +422,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		if isinstance(operations, BaseException):
 			await log(nc, LogLvl.WARNING, f'Failed to load the API spec of {app["id"]}: {operations!r}')
 			continue
-		tools.extend(make_tool(nc, origin, operation) for operation in operations)
+		tools.extend(make_tool(nc, origin, operation, app['id']) for operation in operations)
 	return tools
 
 

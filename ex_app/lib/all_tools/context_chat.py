@@ -10,6 +10,7 @@ from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.decorator import timed_memoize
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import file_id_item, scoped, unscoped
 from ex_app.lib.all_tools.lib.task_processing import run_task
 from ex_app.lib.all_tools.lib.session import nc_request
 
@@ -60,9 +61,34 @@ async def _check_provider_scope_valid(nc: AsyncNextcloudApp, scope_list: list[st
 			raise RuntimeError(f"Provider {scope} is not an available provider. Available providers: {provider_keys}")
 
 
+def _provider_app(provider_id: str) -> str:
+	"""The app of a provider key, which looks like "<appId>__<providerId>"."""
+	return provider_id.split('__', 1)[0].strip()
+
+
 async def get_tools(nc: AsyncNextcloudApp):
+	async def context_chat_scope(scope_type='none', scope_list=None):
+		"""What a question or search covers: the named sources, the apps of the named providers,
+		or, without a scope, the apps of all providers"""
+		if scope_type == 'source':
+			items = []
+			for source in scope_list or []:
+				provider_id, _, item = str(source).partition(':')
+				if provider_id.strip() == 'files__default':
+					items.append(file_id_item(item.strip()))
+				else:
+					# other sources are messages, cards, ...; only their whole app holds them
+					items.append((_provider_app(provider_id), None))
+			return items
+		if scope_type == 'provider':
+			provider_ids = scope_list or []
+		else:
+			provider_ids = [provider.id for provider in await get_context_chat_providers(nc)]
+		return list(dict.fromkeys((_provider_app(provider_id), None) for provider_id in provider_ids))
+
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_context_chat_providers() -> list[str]:
@@ -74,6 +100,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await get_context_chat_providers(nc, True)
 
 	@tool
+	@scoped(context_chat_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def ask_context_chat(
@@ -114,6 +141,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return task_output
 
 	@tool
+	@scoped(context_chat_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def search_context_chat(

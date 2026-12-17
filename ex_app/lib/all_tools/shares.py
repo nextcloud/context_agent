@@ -16,6 +16,16 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import file_id_item, file_path_item, scoped, unscoped
+
+
+def _path_scope(path):
+	return file_path_item(path)
+
+
+def _list_shares_scope(path=None):
+	# without a path the shares of all the user's files are listed
+	return file_path_item(path) if path else ('files', None)
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -38,6 +48,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 		if isinstance(share, list):
 			share = share[0] if share else {}
 		return share
+
+	async def share_scope(share_id):
+		"""A share is in scope with the file or folder it shares"""
+		return file_id_item((await get_share(share_id))['file_source'])
 
 	async def share_deletion_reversibility(share_id):
 		"""A share with a user, group, team or Talk conversation can be made again just
@@ -65,6 +79,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {'file': path, 'shared_with': share.get('share_with_displayname') or share.get('share_with')}
 
 	@tool
+	@scoped(_list_shares_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_shares(path: Optional[str] = None, shared_with_me: bool = False):
@@ -83,6 +98,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('GET', '/ocs/v2.php/apps/files_sharing/api/v1/shares', params=params)
 
 	@tool
+	@scoped(_path_scope)
 	@impulse(ImpulseRadius.INDIVIDUALS)
 	# Whoever it reaches can read and copy it right away; revoking it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -103,6 +119,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		})
 
 	@tool
+	@scoped(_path_scope)
 	@impulse(ImpulseRadius.GROUP)
 	# Whoever it reaches can read and copy it right away; revoking it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -123,6 +140,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		})
 
 	@tool
+	@scoped(share_scope)
 	@impulse(existing_share_radius)
 	# Whoever it reaches can edit, delete or reshare right away; lowering them later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -140,6 +158,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		})
 
 	@tool
+	@scoped(share_scope)
 	@impulse(existing_share_radius)
 	@destructive
 	@reversibility(share_deletion_reversibility)
@@ -154,6 +173,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('DELETE', f'/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}')
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_user_groups():
@@ -165,6 +185,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return user_info.get('groups', [])
 
 	@tool
+	@scoped(share_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_share_info(share_id: int):
