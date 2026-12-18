@@ -26,6 +26,7 @@ from ex_app.lib.errors import UserFacingError
 from ex_app.lib.logger import format_exception_with_ocs_body, log, logger
 from ex_app.lib.mcp_server import UserAuthMiddleware, ToolListMiddleware
 from ex_app.lib.nc_clients import user_client
+from ex_app.lib.transient import retry_transient
 from ex_app.lib.provider import provider, multimodal_provider
 from ex_app.lib.all_tools.lib.impulse import (
     DEFAULT_DESTRUCTIVE_THRESHOLD,
@@ -403,10 +404,38 @@ BG_TASK: asyncio.Task | None = None
 NUM_RUNNING_TASKS_LOCK = asyncio.Lock()
 NUM_RUNNING_TASKS = 0
 
+async def report_result(
+        nc: AsyncNextcloudApp,
+        task_id: int,
+        output: dict | None = None,
+        error_message: str | None = None,
+        user_facing_error_message: str | None = None,
+):
+    """Report the result of a task, retrying transient errors.
+
+    Not nc_py_api's report_result: it ignores every error, and a result that is
+    never delivered leaves the task running forever.
+    """
+    await retry_transient(
+        lambda: nc.ocs(
+            "POST",
+            f"/ocs/v2.php/taskprocessing/tasks_provider/{task_id}/result",
+            json={
+                "taskId": task_id,
+                "output": output,
+                "errorMessage": error_message,
+                "userFacingErrorMessage": user_facing_error_message,
+            },
+        ),
+        f"Reporting the result of task {task_id}",
+    )
+
+
 async def report_error(nc: AsyncNextcloudApp, task_id: int, e: Exception):
     """Report a failed task, passing on the user-facing error message when we have one."""
     # The user-facing message is only picked up by Nextcloud 33+, older versions ignore it.
-    await nc.providers.task_processing.report_result(
+    await report_result(
+        nc,
         task_id,
         error_message=str(e),
         user_facing_error_message=e.user_facing_message if isinstance(e, UserFacingError) else None,
@@ -465,14 +494,13 @@ async def _handle_task(task, nc: AsyncNextcloudApp):
             await log(nc, LogLvl.WARNING, "Error in reporting the error: " + tb_str)
         return
     try:
-        await nc.providers.task_processing.report_result(
-            task["id"],
-            output,
-        )
+        await report_result(nc, task["id"], output)
     except Exception as e:
         try:
             tb_str = await format_exception_with_ocs_body(e)
             await log(nc, LogLvl.ERROR, "Error trying to report the task result: " + tb_str)
+            # an error is smaller than the result and may still get through, the task must not stay running
+            await report_error(nc, task["id"], e)
         except Exception:
             pass
 
