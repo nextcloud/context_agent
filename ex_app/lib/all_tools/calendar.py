@@ -30,6 +30,14 @@ EMAIL_ADDRESS = re.compile(r'[^\s@:;,<>"]+@[^\s@:;,<>"]+')
 # What the Calendar app offers; an event repeating every hour or minute is a mistake
 EVENT_FREQUENCIES = ('DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY')
 RULE_EXAMPLE = "use e.g. 'FREQ=WEEKLY;BYDAY=TH'"
+# The rule parts of RFC 5545 3.3.10. dateutil also takes its own (BYEASTER), which a
+# calendar app would not understand.
+RULE_PARTS = (
+	'FREQ', 'UNTIL', 'COUNT', 'INTERVAL', 'BYSECOND', 'BYMINUTE', 'BYHOUR', 'BYDAY', 'BYMONTHDAY',
+	'BYYEARDAY', 'BYWEEKNO', 'BYMONTH', 'BYSETPOS', 'WKST',
+)
+# RFC 5545 3.3.10: these must not be given when DTSTART is a date, as for an all-day event
+TIME_RULE_PARTS = ('BYHOUR', 'BYMINUTE', 'BYSECOND')
 
 
 def event_recurrence(rule: str, start: date | datetime, tz) -> vRecur:
@@ -42,6 +50,12 @@ def event_recurrence(rule: str, start: date | datetime, tz) -> vRecur:
 	"""
 	recur = _parse_recurrence_rule(rule)
 	timed = isinstance(start, datetime)
+	time_parts = [part for part in TIME_RULE_PARTS if part in recur]
+	if not timed and time_parts:
+		raise ValueError(
+			f"recurrence_rule {rule!r} sets {', '.join(time_parts)}, but an all-day event has no time of day;"
+			" leave those parts out, or give start_time and end_time"
+		)
 	if 'UNTIL' in recur:
 		recur['UNTIL'] = [_recurrence_until(recur['UNTIL'][0], timed, tz)]
 
@@ -68,7 +82,7 @@ def event_recurrence(rule: str, start: date | datetime, tz) -> vRecur:
 		raise ValueError(
 			f"The event would start on {weekday_date(start)}, but recurrence_rule {rule!r} first falls on"
 			f" {weekday_date(first)}. The start is the first occurrence, so start_date has to be a day the rule"
-			" falls on; check its weekday."
+			" falls on; check its weekday and day of the month."
 		)
 	return recur
 
@@ -78,10 +92,20 @@ def _parse_recurrence_rule(rule: str) -> vRecur:
 	text = rule.strip().strip(';')
 	if text[:6].upper() == 'RRULE:':
 		text = text[6:]
+	# the parser keeps only the last of a repeated part, so COUNT=2;COUNT=3 would quietly become COUNT=3
+	names = [part.split('=', 1)[0].strip().upper() for part in text.split(';')]
+	repeated = sorted({name for name in names if name and names.count(name) > 1})
+	if repeated:
+		raise ValueError(f"recurrence_rule {rule!r} gives {', '.join(repeated)} more than once; RFC 5545 allows each part once")
 	try:
 		recur = vRecur.from_ical(text)
 	except ValueError as exc:
 		raise ValueError(f"recurrence_rule {rule!r} is not an RFC 5545 RRULE ({exc}); {RULE_EXAMPLE}") from None
+	unknown = [part for part in recur if part not in RULE_PARTS]
+	if unknown:
+		raise ValueError(
+			f"recurrence_rule {rule!r} has {', '.join(unknown)}, which is not an RFC 5545 rule part; {RULE_EXAMPLE}"
+		)
 	frequency = (recur.get('FREQ') or [None])[0]
 	if frequency not in EVENT_FREQUENCIES:
 		raise ValueError(
@@ -91,6 +115,8 @@ def _parse_recurrence_rule(rule: str) -> vRecur:
 		raise ValueError(f"recurrence_rule {rule!r} has both COUNT and UNTIL; RFC 5545 allows one of them")
 	if any(interval < 1 for interval in recur.get('INTERVAL', [])):
 		raise ValueError(f"recurrence_rule {rule!r} needs an INTERVAL of 1 or more")
+	if any(count < 1 for count in recur.get('COUNT', [])):
+		raise ValueError(f"recurrence_rule {rule!r} needs a COUNT of 1 or more")
 	# dateutil takes these, but RFC 5545 numbers weekdays (1MO, -1FR) within a month or year only
 	if frequency not in ('MONTHLY', 'YEARLY') and any(day[:-2] for day in recur.get('BYDAY', [])):
 		raise ValueError(f"recurrence_rule {rule!r} numbers a weekday in BYDAY, which needs FREQ=MONTHLY or YEARLY")
