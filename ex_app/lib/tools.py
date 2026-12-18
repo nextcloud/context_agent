@@ -90,6 +90,23 @@ async def get_confirmation_policy(nc: AsyncNextcloudApp) -> ConfirmationPolicy:
 
 # Key in a tool's metadata naming the module in all_tools it was loaded from
 TOOL_MODULE_METADATA_KEY = "tool_module"
+# Key in a tool's metadata naming the group it is loaded in, for modules that split their tools into groups
+TOOL_GROUP_METADATA_KEY = "tool_group"
+
+TOOL_LOADING_SETTING_ID = 'tool_loading_on_demand'
+DEFAULT_TOOL_LOADING_ON_DEMAND = True
+
+
+def tool_group(tool) -> str:
+	"""The group a tool is loaded in: its module, unless the module gave it a group of its own"""
+	metadata = tool.metadata or {}
+	return metadata.get(TOOL_GROUP_METADATA_KEY) or metadata.get(TOOL_MODULE_METADATA_KEY) or tool.name
+
+
+@timed_memoize(1*60)
+async def get_tool_loading_on_demand(nc: AsyncNextcloudApp) -> bool:
+	"""Whether a request offers only the tools the conversation needs, see tool_groups.py"""
+	return await _get_flag(nc, TOOL_LOADING_SETTING_ID, DEFAULT_TOOL_LOADING_ON_DEMAND)
 
 
 @timed_memoize(1*60)

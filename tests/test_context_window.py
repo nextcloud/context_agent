@@ -52,6 +52,11 @@ def tool_turn(n: int, output: str, calls: int = 1) -> list:
     ]
 
 
+
+async def offer_all_tools(nc):
+    """These tests are about requests that offer every tool, see test_tool_groups.py for the others"""
+    return False
+
 def test_truncate_text_keeps_head_and_tail():
     text = "".join(f"line {i}\n" for i in range(2000))
     truncated = truncate_text(text, 1000, "lookup")
@@ -500,6 +505,7 @@ def test_react_summarizes_dropped_turns_without_streaming_the_summary():
         (agent, "get_tools", get_tools),
         (agent, "get_confirmation_policy", get_confirmation_policy),
         (agent, "get_context_budget", get_context_budget),
+        (agent, "get_tool_loading_on_demand", offer_all_tools),
         (agent, "user_timezone_async", user_timezone_async),
         (ChatWithNextcloud, "_schedule_task", schedule_task),
     ]
@@ -589,6 +595,7 @@ def test_react_summarizes_a_long_conversation_in_steps():
         (agent, "get_tools", get_tools),
         (agent, "get_confirmation_policy", get_confirmation_policy),
         (agent, "get_context_budget", get_context_budget),
+        (agent, "get_tool_loading_on_demand", offer_all_tools),
         (agent, "user_timezone_async", user_timezone_async),
         (ChatWithNextcloud, "_schedule_task", schedule_task),
     ]
@@ -711,6 +718,7 @@ def test_react_counts_instructions_and_tools_towards_the_budget():
             (agent, "get_tools", get_tools),
             (agent, "get_confirmation_policy", get_confirmation_policy),
             (agent, "get_context_budget", get_context_budget),
+            (agent, "get_tool_loading_on_demand", offer_all_tools),
             (agent, "user_timezone_async", user_timezone_async),
             (agent, "log", log),
             (ChatWithNextcloud, "_schedule_task", schedule_task),

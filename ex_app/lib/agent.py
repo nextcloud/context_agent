@@ -31,7 +31,8 @@ from ex_app.lib.nc_model import (
 	extract_text_content,
 )
 from ex_app.lib.signature import add_signature, load_legacy_key, load_or_create_key, verify_signature
-from ex_app.lib.tools import get_confirmation_policy, get_context_budget, get_tools
+from ex_app.lib.tool_groups import ToolGroups
+from ex_app.lib.tools import get_categories, get_confirmation_policy, get_context_budget, get_tool_loading_on_demand, get_tools
 
 graph_config = {
 	# Dummy thread id as we return the whole state
@@ -176,10 +177,21 @@ async def react(
 	except Exception:
 		tz_name = user_tz = None
 
+	tool_groups = ToolGroups(tools, get_categories()) if await get_tool_loading_on_demand(nc) else None
+	graph_tools = tools + [tool_groups.load_tool] if tool_groups is not None and tool_groups.loadable else tools
+
 	# A model per task, as tasks of different users run concurrently
-	bound_model = ChatWithNextcloud(nc=nc, multimodal=multimodal).bind_tools(tools)
-	# The tool descriptions are sent with every request, so they count towards the context budget
-	tools_size = len(json.dumps(cast(ChatWithNextcloud, bound_model).tools))
+	model = ChatWithNextcloud(nc=nc, multimodal=multimodal)
+	bound_models: dict[tuple[str, ...], tuple[Any, int]] = {}
+
+	def bind(offered_tools) -> tuple[Any, int]:
+		"""The model with the given tools, and the size of their descriptions"""
+		key = tuple(t.name for t in offered_tools)
+		if key not in bound_models:
+			bound = model.bind_tools(offered_tools)
+			# The tool descriptions are sent with every request, so they count towards the context budget
+			bound_models[key] = (bound, len(json.dumps(cast(ChatWithNextcloud, bound).tools)))
+		return bound_models[key]
 
 	def tool_enabled(tool_name):
 		for tool in tools:
@@ -285,6 +297,9 @@ At the end of each message to the user, if you have carried out a task or answer
 					" or when they describe a clearly reusable procedure that should be remembered.\n"
 				)
 
+		if tool_groups is not None:
+			system_prompt_text += tool_groups.catalogue()
+
 		system_prompt_text += format_output_mode(task['input'].get('output_mode'))
 
 		# this is similar to customizing the create_react_agent with state_modifier, but is a lot more flexible
@@ -292,6 +307,8 @@ At the end of each message to the user, if you have carried out a task or answer
 			system_prompt_text.replace("{CURRENT_DATE}", current_date).replace("{DATE_SUFFIX}", date_suffix)
 			+ format_user_instructions(task['input'].get('user_instructions'))
 		)
+
+		bound_model, tools_size = bind(tool_groups.offered(state["messages"]) if tool_groups is not None else tools)
 
 		summary = state.get("summary") or ""
 		# What is sent along with the conversation comes off the budget
@@ -340,7 +357,7 @@ At the end of each message to the user, if you have carried out a task or answer
 		# if this fails, we fail the whole task
 		checkpointer = load_conversation_old(task['input']['conversation_token'])
 
-	graph, classifications = await get_graph(call_model, tools, checkpointer, policy)
+	graph, classifications = await get_graph(call_model, graph_tools, checkpointer, policy)
 
 	# A copy per task, as tasks run concurrently. Tools can read the id of the task they run for from their config.
 	# The key starts with "__" so that langgraph does not copy it into the metadata of the checkpoints in the conversation token.
