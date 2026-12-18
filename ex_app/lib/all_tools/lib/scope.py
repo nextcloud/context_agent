@@ -8,6 +8,7 @@ scope limits with :func:`unscoped`. A tool with neither is checked by the app of
 its module as a whole; a module nobody mapped counts as an app of its own name.
 """
 import asyncio
+import contextvars
 import re
 import time
 from functools import wraps
@@ -213,7 +214,11 @@ async def get_agent_id(nc: AsyncNextcloudApp) -> int:
 		raise ScopeCheckError(f'Could not get the agent of the user: {e}') from e
 
 
-# (user, agent, app, item) -> (time, in scope)
+# The files attached to the message the current task answers: the user handed them over,
+# so they are in scope for this task. Set per task, as tasks of different users run concurrently.
+attached_file_ids: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextVar('attached_file_ids', default=())
+
+# (user, agent, app, item, attached files) -> (time, in scope)
 _scope_cache: dict[tuple[str, int, str, str | None], tuple[float, bool]] = {}
 
 
@@ -225,7 +230,8 @@ def forget_scope(user_id: str) -> None:
 
 async def is_in_scope(nc: AsyncNextcloudApp, agent_id: int, app: str, item_id: str | None) -> bool:
 	user_id = await nc.user
-	key = (user_id, agent_id, app, item_id)
+	attached = attached_file_ids.get() if app == 'files' else ()
+	key = (user_id, agent_id, app, item_id, attached)
 	cached = _scope_cache.get(key)
 	now = time.time()
 	if cached is not None and now - cached[0] < SCOPE_CACHE_TTL:
@@ -234,8 +240,9 @@ async def is_in_scope(nc: AsyncNextcloudApp, agent_id: int, app: str, item_id: s
 	if item_id is not None:
 		# the route takes slashes in item IDs ("path:/a/b") as they are
 		url += '/' + quote(item_id, safe='/:')
+	params = {'attachedFileIds': ','.join(str(file_id) for file_id in attached)} if attached else None
 	try:
-		response = await nc.ocs('GET', url)
+		response = await nc.ocs('GET', url, params=params)
 	except Exception as e:  # noqa: BLE001 - an unanswered check keeps the call from running
 		raise ScopeCheckError(f'Could not check the scope of the user: {e}') from e
 	in_scope = bool(response.get('inScope', False))

@@ -48,8 +48,9 @@ class FakeNextcloud:
 	async def capabilities(self):
 		return {'assistant': {'version': '4.4.0', 'agent_scope': self.supported}}
 
-	async def ocs(self, method, url, **kwargs):
+	async def ocs(self, method, url, params=None, **kwargs):
 		self.requests.append(url)
+		self.params = params
 		if url.endswith('/api/v1/agent'):
 			return {'agent': {'id': 99, 'isScopeSet': True}}
 		_, _, rest = url.partition('/api/v1/scope/')
@@ -339,6 +340,22 @@ def test_a_failing_registration_does_not_fail_the_creation():
 	nc.ocs = ocs
 	run(add_created_item(nc, 'deck', 'board:12'))
 
+
+def test_attached_files_go_along_with_file_checks_only():
+	from ex_app.lib.all_tools.lib.scope import attached_file_ids, is_in_scope
+
+	nc = FakeNextcloud(user='pia')
+
+	async def check():
+		attached_file_ids.set((21, 35))
+		await is_in_scope(nc, 99, 'files', 'path:/Other/notes.md')
+		files_params = nc.params
+		await is_in_scope(nc, 99, 'deck', 'board:1')
+		return files_params, nc.params
+
+	files_params, deck_params = run(check())
+	assert files_params == {'attachedFileIds': '21,35'}
+	assert deck_params is None
 
 
 def _refused_turn(call_id):

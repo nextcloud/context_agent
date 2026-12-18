@@ -15,7 +15,7 @@ from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl, persistent_storage
 
 from ex_app.lib.all_tools.context_chat import get_context_chat_providers
-from ex_app.lib.all_tools.lib.scope import OutOfScopeError, ScopeCheckError, find_out_of_scope, forget_scope
+from ex_app.lib.all_tools.lib.scope import OutOfScopeError, ScopeCheckError, attached_file_ids, find_out_of_scope, forget_scope
 from ex_app.lib.all_tools.lib.tz import user_timezone_async
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
 from ex_app.lib.all_tools.skills import list_skills_metadata
@@ -168,6 +168,7 @@ async def react(
 
 	# the scope answers are reused within a task only, so a change the user made applies from the next one
 	forget_scope(await nc.user)
+	attached_file_ids.set(tuple(int(file_id) for file_id in task['input'].get('input_attachments') or []))
 	tools = await get_tools(nc)
 	policy = await get_confirmation_policy(nc)
 	context_budget = await get_context_budget(nc)
