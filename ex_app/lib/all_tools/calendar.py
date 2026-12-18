@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 import vobject
 
 from ex_app.lib.all_tools.lib.audience import principal_radius
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone, weekday_date
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
 from ex_app.lib.all_tools.lib.session import nc_dav_request
@@ -291,6 +291,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(event_radius)
 	@reversibility(event_reversibility)
 	@item_count(event_size)
+	@confirmation_display(highlight=('title', 'start_date', 'start_time', 'recurrence_rule', 'attendees'))
 	async def schedule_event(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None, recurrence_rule: Optional[str] = None):
 		"""
 		Create a new event or meeting in a calendar. Omit start_time and end_time parameters to create an all-day event.
