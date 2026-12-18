@@ -59,6 +59,12 @@ def event_recurrence(rule: str, start: date | datetime, tz) -> vRecur:
 			" check UNTIL and the BY parts"
 		)
 	if first != first_start:
+		if timed:
+			raise ValueError(
+				f"The event would start on {weekday_date(start)} at {start:%H:%M}, but recurrence_rule {rule!r}"
+				f" first falls on {weekday_date(first)} at {first:%H:%M}. The start is the first occurrence, so"
+				" start_date and start_time have to be a day and time the rule falls on; check its weekday and time."
+			)
 		raise ValueError(
 			f"The event would start on {weekday_date(start)}, but recurrence_rule {rule!r} first falls on"
 			f" {weekday_date(first)}. The start is the first occurrence, so start_date has to be a day the rule"

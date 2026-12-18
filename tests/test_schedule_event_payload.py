@@ -230,6 +230,18 @@ def test_start_off_the_rule_is_refused_before_anything_is_created():
 	raise AssertionError("expected ValueError for a start date the rule does not fall on")
 
 
+def test_start_at_a_time_off_the_rule_names_both_times():
+	# right weekday, wrong time: the message has to point at the time, not only the weekday
+	try:
+		_timed(recurrence_rule="FREQ=WEEKLY;BYDAY=TH;BYHOUR=9")
+	except ValueError as exc:
+		assert "Thursday, 2026-12-17 at 10:00" in str(exc) and "Thursday, 2026-12-24 at 09:00" in str(exc), exc
+		assert "weekday and time" in str(exc), exc
+		assert "ics" not in CAPTURED
+		return
+	raise AssertionError("expected ValueError for a start time the rule does not fall on")
+
+
 def test_bad_rules_are_refused_before_anything_is_created():
 	for rule in (
 		"FREQ=SOMETIMES",
