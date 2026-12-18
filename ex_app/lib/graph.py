@@ -4,7 +4,7 @@ import asyncio
 import json
 import traceback
 from collections import Counter
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
@@ -28,6 +28,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	is_always_allowed,
 	is_always_confirmed,
 )
+from ex_app.lib.all_tools.lib.scope import REQUEST_ACCESS_TOOL_NAME
 
 # The two tool nodes hold the same tools; only one of them is interrupted before.
 # Which one a batch of calls is routed to is decided by the ConfirmationPolicy.
@@ -42,6 +43,8 @@ REPEATED_CALLS_NODE = "repeated_calls"
 # Once the model insists on a call that was already turned away, it gets one more
 # turn without tools, so it can only tell the user what could not be done.
 STOP_REPEATED_CALLS_NODE = "stop_repeated_calls"
+# Answers a batch of calls of which some are outside the scope of the agent, without running any
+OUT_OF_SCOPE_NODE = "out_of_scope_calls"
 
 # Kept in the additional_kwargs of the ToolMessages the agent writes itself, so the
 # repeat guard can tell from the conversation how a call went.
@@ -49,6 +52,8 @@ OUTCOME_KEY = 'context_agent_outcome'
 OUTCOME_DENIED = 'denied'
 OUTCOME_FAILED = 'failed'
 OUTCOME_BLOCKED = 'blocked'
+# Turned away as outside the scope; counted like a failure until the agent asks for access
+OUTCOME_OUT_OF_SCOPE = 'out_of_scope'
 
 # A failed call may be repeated once, as the failure may have been a passing one.
 MAX_IDENTICAL_FAILURES = 2
@@ -227,6 +232,10 @@ def find_repeated_calls(messages: Sequence[BaseMessage]) -> dict[str, str]:
 			for tool_call in message.tool_calls:
 				keys_by_id[tool_call["id"]] = _call_key(tool_call)
 		elif isinstance(message, ToolMessage):
+			if message.name == REQUEST_ACCESS_TOOL_NAME:
+				# the user may have just granted access, so calls refused before may run now
+				for seen in outcomes.values():
+					seen.pop(OUTCOME_OUT_OF_SCOPE, None)
 			outcome = message.additional_kwargs.get(OUTCOME_KEY)
 			key = keys_by_id.get(message.tool_call_id)
 			if outcome is not None and key is not None:
@@ -241,7 +250,7 @@ def find_repeated_calls(messages: Sequence[BaseMessage]) -> dict[str, str]:
 			repeated[tool_call["id"]] = OUTCOME_BLOCKED
 		elif seen[OUTCOME_DENIED]:
 			repeated[tool_call["id"]] = OUTCOME_DENIED
-		elif seen[OUTCOME_FAILED] >= MAX_IDENTICAL_FAILURES:
+		elif seen[OUTCOME_FAILED] >= MAX_IDENTICAL_FAILURES or seen[OUTCOME_OUT_OF_SCOPE] >= MAX_IDENTICAL_FAILURES:
 			repeated[tool_call["id"]] = OUTCOME_FAILED
 	return repeated
 
@@ -300,14 +309,43 @@ def create_tool_node_with_fallback(tools: list) -> dict:
 		[RunnableLambda(handle_tool_error)], exception_key="error"
 	)
 
+def answer_out_of_scope_calls(tool_calls, problems: dict[str, str]) -> list[ToolMessage]:
+	"""Answer every pending call when some are outside the scope.
+
+	The others are not run either: they may depend on the ones that are not, and
+	one of them may need a confirmation that the user would then be asked for
+	about a batch that cannot run as a whole. Their answer says so, so the model
+	does not take them for refused too.
+	"""
+	answers = []
+	for tool_call in tool_calls:
+		problem = problems.get(tool_call["id"])
+		answers.append(ToolMessage(
+			content=problem if problem is not None else (
+				"Not run yet, only because it was requested together with a call outside the scope;"
+				" this call itself was not refused. Call it again if you still need it."
+			),
+			tool_call_id=tool_call["id"],
+			name=tool_call["name"],
+			status="error",
+			# so the same call is not tried over and over, until the agent asks for access
+			additional_kwargs={OUTCOME_KEY: OUTCOME_OUT_OF_SCOPE} if problem is not None else {},
+		))
+	return answers
+
+
 async def get_graph(
 	call_model,
 	tools,
 	checkpointer,
 	policy: ConfirmationPolicy = ConfirmationPolicy(),
+	scope_check: Callable[[Any, dict], Awaitable[str | None]] | None = None,
 ) -> tuple[CompiledStateGraph, CallClassifications]:
 	"""Build the agent graph, along with the :class:`CallClassifications` that its
 	routing writes to.
+
+	``scope_check`` takes a tool and the arguments of a call to it and returns why
+	the call is outside the scope of the agent, or None if it may run.
 	"""
 	tools_by_name = {tool.name: tool for tool in tools}
 	classifications = CallClassifications(policy)
@@ -321,6 +359,24 @@ async def get_graph(
 	workflow.add_node(CONFIRM_TOOLS_NODE, create_tool_node_with_fallback(tools))
 	workflow.add_node(REPEATED_CALLS_NODE, answer_repeated_calls)
 	workflow.add_node(STOP_REPEATED_CALLS_NODE, stop_repeated_calls)
+
+	async def find_out_of_scope_calls(state: AgentState) -> dict[str, str]:
+		"""Why each pending call that is outside the scope may not run, by call id"""
+		if scope_check is None:
+			return {}
+		tool_calls = state["messages"][-1].tool_calls
+		checked = await asyncio.gather(*(
+			scope_check(tools_by_name[tc["name"]], tc.get("args") or {})
+			for tc in tool_calls if tc["name"] in tools_by_name
+		))
+		known = [tc for tc in tool_calls if tc["name"] in tools_by_name]
+		return {tc["id"]: problem for tc, problem in zip(known, checked) if problem is not None}
+
+	async def answer_out_of_scope(state: AgentState) -> dict:
+		problems = await find_out_of_scope_calls(state)
+		return {"messages": answer_out_of_scope_calls(state["messages"][-1].tool_calls, problems)}
+
+	workflow.add_node(OUT_OF_SCOPE_NODE, answer_out_of_scope)
 
 	# Set the entrypoint as `agent`
 	# This means that this node is the first one called
@@ -406,6 +462,12 @@ async def get_graph(
 			if OUTCOME_BLOCKED in repeated.values():
 				return STOP_REPEATED_CALLS_NODE
 			return REPEATED_CALLS_NODE
+		# before asking the user: a call that cannot run is not worth a confirmation
+		out_of_scope = await find_out_of_scope_calls(state)
+		if out_of_scope:
+			names = {tc["id"]: tc["name"] for tc in state["messages"][-1].tool_calls}
+			print(f"Not running calls outside the scope: {[(names.get(call_id), problem) for call_id, problem in out_of_scope.items()]}")
+			return OUT_OF_SCOPE_NODE
 		reasons = policy.reasons(await classify_pending_calls(state))
 		if reasons:
 			print(f"Asking the user: {'; '.join(reasons)}")
@@ -414,12 +476,13 @@ async def get_graph(
 		return AUTO_TOOLS_NODE
 
 	workflow.add_conditional_edges(
-		"agent", route_tools, [AUTO_TOOLS_NODE, CONFIRM_TOOLS_NODE, REPEATED_CALLS_NODE, STOP_REPEATED_CALLS_NODE, END]
+		"agent", route_tools, [AUTO_TOOLS_NODE, CONFIRM_TOOLS_NODE, REPEATED_CALLS_NODE, STOP_REPEATED_CALLS_NODE, OUT_OF_SCOPE_NODE, END]
 	)
 	workflow.add_edge(AUTO_TOOLS_NODE, "agent")
 	workflow.add_edge(CONFIRM_TOOLS_NODE, "agent")
 	workflow.add_edge(REPEATED_CALLS_NODE, "agent")
 	workflow.add_edge(STOP_REPEATED_CALLS_NODE, "agent")
+	workflow.add_edge(OUT_OF_SCOPE_NODE, "agent")
 
 	# Now we can compile and visualize our graph
 	graph = workflow.compile(

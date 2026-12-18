@@ -147,7 +147,7 @@ class _FakeNextcloudApp:
 
 def test_call_fills_in_the_request_and_unwraps_the_ocs_envelope():
 	nc = _FakeNextcloudApp()
-	tool = openapi.make_tool(nc, 'https://cloud.example', _operations()['notes_note_update'])
+	tool = openapi.make_tool(nc, 'https://cloud.example', _operations()['notes_note_update'], 'notes')
 	result = asyncio.run(tool.ainvoke({'id': 4, 'title': 'Hi', 'unknown': 1}))
 	assert json.loads(result) == {'ok': True}
 	method, url, kwargs = nc.requests[0]
@@ -159,7 +159,7 @@ def test_call_fills_in_the_request_and_unwraps_the_ocs_envelope():
 def test_errors_carry_the_ocs_message():
 	url = 'https://cloud.example/ocs/v2.php/apps/notes/api/v1/notes/4'
 	nc = _FakeNextcloudApp({url: _Response(404, {'ocs': {'meta': {'message': 'Note not found'}, 'data': []}})})
-	tool = openapi.make_tool(nc, 'https://cloud.example', _operations()['notes_note_get'])
+	tool = openapi.make_tool(nc, 'https://cloud.example', _operations()['notes_note_get'], 'notes')
 	try:
 		asyncio.run(tool.ainvoke({'id': 4}))
 	except ValueError as e:
@@ -169,7 +169,7 @@ def test_errors_carry_the_ocs_message():
 
 
 def _call_fails(nc, operation, tool_args, expected):
-	tool = openapi.make_tool(nc, 'https://cloud.example', operation)
+	tool = openapi.make_tool(nc, 'https://cloud.example', operation, 'notes')
 	try:
 		asyncio.run(tool.ainvoke(tool_args))
 	except ValueError as e:
@@ -205,8 +205,8 @@ def test_argument_names_have_no_dots():
 def test_only_reads_are_marked():
 	nc = _FakeNextcloudApp()
 	operations = _operations()
-	read = openapi.make_tool(nc, '', operations['notes_note_get'])
-	write = openapi.make_tool(nc, '', operations['notes_note_update'])
+	read = openapi.make_tool(nc, '', operations['notes_note_get'], 'notes')
+	write = openapi.make_tool(nc, '', operations['notes_note_update'], 'notes')
 	assert impulse_lib.get_impulse_hook(read) is not None
 	assert getattr(read.coroutine, impulse_lib._ITEM_COUNT_ATTR) == 0
 	assert getattr(write.coroutine, impulse_lib._ATTR, None) is None

@@ -15,6 +15,7 @@ from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl, persistent_storage
 
 from ex_app.lib.all_tools.context_chat import get_context_chat_providers
+from ex_app.lib.all_tools.lib.scope import OutOfScopeError, ScopeCheckError, attached_file_ids, find_out_of_scope, forget_scope
 from ex_app.lib.all_tools.lib.tz import user_timezone_async
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
 from ex_app.lib.all_tools.skills import list_skills_metadata
@@ -31,7 +32,7 @@ from ex_app.lib.nc_model import (
 	extract_text_content,
 )
 from ex_app.lib.signature import add_signature, load_legacy_key, load_or_create_key, verify_signature
-from ex_app.lib.tools import get_confirmation_policy, get_context_budget, get_tools
+from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_confirmation_policy, get_context_budget, get_tools
 
 graph_config = {
 	# Dummy thread id as we return the whole state
@@ -165,6 +166,9 @@ async def react(
 ):
 	multimodal = task.get('type') == MULTIMODAL_INTERACTION
 
+	# the scope answers are reused within a task only, so a change the user made applies from the next one
+	forget_scope(await nc.user)
+	attached_file_ids.set(tuple(int(file_id) for file_id in task['input'].get('input_attachments') or []))
 	tools = await get_tools(nc)
 	policy = await get_confirmation_policy(nc)
 	context_budget = await get_context_budget(nc)
@@ -261,6 +265,14 @@ At the end of each message to the user, if you have carried out a task or answer
 			base_url = await get_absolute_base_url(nc) or nc.app_cfg.endpoint.rstrip('/')
 			system_prompt_text += f"This Nextcloud instance is reachable at {base_url}. URLs starting with this root belong to this Nextcloud instance; use the parse_nextcloud_url tool to turn such a link the user pasted into concrete ids before calling the relevant app tools.\n"
 
+		if tool_enabled("request_access"):
+			system_prompt_text += ("The user decides which apps and items you can access. A tool tells you when something is outside"
+			                       " that scope. Listing the boards, conversations, calendars and other containers always works,"
+			                       " so you can find what the user means. If the user asked you to work with something outside"
+			                       " the scope, call the request_access tool right away: it asks the user for you, so do not ask"
+			                       " them in your reply whether you should, or send them to their settings. Never try to reach"
+			                       " it another way.\n")
+
 		if task['input'].get('memories'):
 			system_prompt_text += "You can remember things from other conversations with the user. If relevant, take into account the following memories:\n\n" + "\n".join(task['input']['memories']) + " Make sure to verify claims from memories if possible as they could be outdated or simply false.\n\n"
 		if tool_enabled("load_memory"):
@@ -340,7 +352,14 @@ At the end of each message to the user, if you have carried out a task or answer
 		# if this fails, we fail the whole task
 		checkpointer = load_conversation_old(task['input']['conversation_token'])
 
-	graph, classifications = await get_graph(call_model, tools, checkpointer, policy)
+	async def scope_check(tool, tool_args: dict) -> str | None:
+		try:
+			out_of_scope = await find_out_of_scope(nc, tool, tool_args, (tool.metadata or {}).get(TOOL_MODULE_METADATA_KEY))
+		except ScopeCheckError as e:
+			return str(e)
+		return str(OutOfScopeError(out_of_scope)) if out_of_scope else None
+
+	graph, classifications = await get_graph(call_model, tools, checkpointer, policy, scope_check)
 
 	# A copy per task, as tasks run concurrently. Tools can read the id of the task they run for from their config.
 	# The key starts with "__" so that langgraph does not copy it into the metadata of the checkpoints in the conversation token.

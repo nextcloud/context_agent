@@ -20,6 +20,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import scoped, unscoped
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.logger import log
 
@@ -140,9 +141,30 @@ async def _list_mails_between(nc, folder_id: int, start: int | None, before: int
 	return result
 
 
+def account_item(account_id) -> tuple[str, str]:
+	return 'mail', f'account:{int(account_id)}'
+
+
+def _account_scope(account_id):
+	return account_item(account_id)
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 	def recipient_count(to_emails=None):
 		return len(to_emails or [])
+
+	async def folder_scope(folder_id):
+		"""A folder is in scope with the account it belongs to."""
+		for account in await nc.ocs('GET', '/ocs/v2.php/apps/mail/account/list') or []:
+			mailboxes = await nc.ocs('GET', '/ocs/v2.php/apps/mail/ocs/mailboxes', json={'accountId': account.get('id')})
+			if any(mailbox.get('databaseId') == int(folder_id) for mailbox in mailboxes or []):
+				return account_item(account.get('id'))
+		raise ValueError(f'No mail folder with id {folder_id!r}')
+
+	async def message_scope(message_id):
+		"""A message is in scope with the account it was received in."""
+		message = await nc.ocs('GET', f'/ocs/v2.php/apps/mail/message/{int(message_id)}')
+		return account_item(message['accountId'])
 
 	async def mail_label(account_id, from_email=None, to_emails=None):
 		"""Name the sender as Mail knows the account: from_email is only the model's word for it."""
@@ -159,6 +181,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {'sender': sender, 'recipients': list(to_emails or [])}
 
 	@tool
+	@scoped(_account_scope)
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(recipient_count)
@@ -194,6 +217,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		raise Exception("Failed to send email")
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_mail_account_list():
@@ -206,6 +230,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_mail_folder_list(account_id: int):
@@ -217,6 +242,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 
 	@tool
+	@scoped(folder_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_mails(folder_id: int, n_mails: int = 30, since: Optional[str] = None, before: Optional[str] = None):
@@ -247,6 +273,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 
 	@tool
+	@scoped(message_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_mail(message_id: int):

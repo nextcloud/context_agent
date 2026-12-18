@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -29,6 +29,7 @@ from ex_app.lib.all_tools.lib.calendar_search import (
     validate_search,
 )
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import scoped
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 MAX_CONCURRENT_CALENDAR_QUERIES = 4
@@ -46,7 +47,18 @@ class CalendarRequestError(RuntimeError):
 
 
 async def get_tools(nc: AsyncNextcloudApp):
+    async def calendars_scope(calendar_names=None):
+        """Each named calendar by its URI; without names every calendar is searched, so the whole app"""
+        if not calendar_names:
+            return [('calendar', None)]
+        names = [calendar_names] if isinstance(calendar_names, str) else list(calendar_names)
+        calendars, _ = await _list_event_calendars(nc)
+        # matched like the search does; names it does not find are not searched, so need no access
+        selected, _ = _select_calendars(calendars, names)
+        return [('calendar', 'calendar:' + unquote(calendar.href.rstrip('/').rsplit('/', 1)[-1])) for calendar in selected]
+
     @tool
+    @scoped(calendars_scope)
     @impulse(ImpulseRadius.SELF)
     @read_only
     async def search_calendar_events(

@@ -13,8 +13,9 @@ from fastmcp.tools import FunctionTool, Tool
 from langchain_core.tools.base import _get_runnable_config_param
 from mcp import types as mt
 from ex_app.lib.all_tools.lib.impulse import StaticClassification, static_classification
+from ex_app.lib.all_tools.lib.scope import forget_scope
 from ex_app.lib.nc_clients import user_client
-from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_tools
+from ex_app.lib.tools import SCOPE_TOOL_MODULE, TOOL_MODULE_METADATA_KEY, get_tools
 import requests
 
 # Seconds to wait for Nextcloud to tell us whose credentials a request carries
@@ -59,7 +60,9 @@ LAST_MCP_TOOL_UPDATE = 0
 # Modules in all_tools whose tools are not exposed on the MCP server. The tools of
 # the configured MCP servers are only proxied by us; clients can talk to those
 # servers directly, and we would end up serving ourselves if pointed at our own endpoint.
-EXCLUDED_TOOL_MODULES = {"mcp"}
+# Access to more of the scope is granted by the user confirming it in the Assistant,
+# which an MCP client cannot do.
+EXCLUDED_TOOL_MODULES = {"mcp", SCOPE_TOOL_MODULE}
 
 
 def is_exposed(tool) -> bool:
@@ -184,6 +187,8 @@ def mcp_tool(tool, tool_name: str | None = None):
 			kwargs[config_param] = {"configurable": {}}
 		ctx = get_context()
 		nc = ctx.get_state('nextcloud')
+		# each call checks the scope as it is now, like each agent task does
+		forget_scope(await nc.user)
 		tools = await get_exposed_tools(nc)
 		invoked_name = tool_name or tool.__name__
 		for t in tools:

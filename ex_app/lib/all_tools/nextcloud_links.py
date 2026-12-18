@@ -11,6 +11,7 @@ from nc_py_api import AsyncNextcloudApp
 from nc_py_api.ex_app import LogLvl
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import unscoped
 from ex_app.lib.logger import log
 
 # The user-facing absolute base URL is stable for the app's lifetime; resolve it once.
@@ -501,6 +502,7 @@ def _parse_nextcloud_url(url: str) -> dict:
 async def get_tools(nc: AsyncNextcloudApp):
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def parse_nextcloud_url(url: str):
