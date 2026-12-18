@@ -31,6 +31,7 @@ HIGHLIGHTS = {
 	'create_scheduled_task': ['title', 'prompt'],
 	'update_scheduled_task': ['title', 'prompt'],
 	'create_work_package': ['title', 'description'],
+	'schedule_event': ['title', 'start_date', 'start_time', 'recurrence_rule', 'attendees'],
 	'update_circle': ['name'],
 }
 
