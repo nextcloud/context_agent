@@ -72,6 +72,15 @@ def test_message_tools_name_the_author_and_text():
 		assert list(label) == ['message', 'author', 'conversation'], (name, label)
 
 
+def test_labels_name_the_conversation_also_by_token():
+	assert _label('add_reaction', conversation_name=TOKEN, message_id=7, reaction='👍')['conversation'] == 'Team'
+	assert _label('close_poll', conversation_name=TOKEN, poll_id=3) == {'poll': 'Where to eat?', 'conversation': 'Team'}
+	assert _label('send_message_to_conversation', conversation_name=TOKEN, message='Hi') == {'conversation': 'Team'}
+	assert _label('share_file_to_conversation', conversation_name=TOKEN, file_path='/Notes.md') == {
+		'file': '/Notes.md', 'conversation': 'Team',
+	}
+
+
 def test_long_message_is_cut():
 	label = _label('add_reaction', conversation_name='Team', message_id=9, reaction='👍')
 	assert label == {'message': f'{LONG[:LABEL_MAX_LENGTH - 1].rstrip()}…', 'author': 'Carol', 'conversation': 'Team'}, label
