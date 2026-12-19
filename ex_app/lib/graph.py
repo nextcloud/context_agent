@@ -12,9 +12,9 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from niquests import ConnectionError as RequestConnectionError, Timeout
 from typing_extensions import TypedDict, Annotated, NotRequired
 
+from ex_app.lib.errors import is_server_unavailable
 from ex_app.lib.all_tools.lib.impulse import (
 	ALLOWED_CALL,
 	CallClassification,
@@ -141,16 +141,6 @@ class CallClassifications:
 				call['highlighted'] = highlighted
 			annotated.append(call)
 		return annotated
-
-
-def is_server_unavailable(error: BaseException) -> bool:
-	"""Whether an error says the server is busy or unreachable, rather than that the call was wrong."""
-	if isinstance(error, (RequestConnectionError, Timeout, ConnectionError, TimeoutError)):
-		return True
-	status = getattr(error, 'status_code', None)
-	if status is None:
-		status = getattr(getattr(error, 'response', None), 'status_code', None)
-	return isinstance(status, int) and (status == 429 or status >= 500)
 
 
 def handle_tool_error(state) -> dict:

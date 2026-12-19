@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
-from ex_app.lib.errors import UserFacingError
+from ex_app.lib.errors import UserFacingError, is_server_unavailable
 from ex_app.lib.logger import log
 
 
@@ -83,6 +83,11 @@ class Task(BaseModel):
 	preferStreaming: bool | None = None
 	# Serialized by Nextcloud 33+; the admin-facing `errorMessage` is never exposed over OCS
 	userFacingErrorMessage: str | None = None
+
+
+# Longest wait between two attempts to schedule a task, in seconds
+SCHEDULE_MAX_WAIT = 10
+NEXTCLOUD_UNAVAILABLE_MESSAGE = "Nextcloud did not respond. Please try again."
 
 
 def task_failed_error(task: Task) -> UserFacingError:
@@ -187,18 +192,16 @@ class ChatWithNextcloud(BaseChatModel):
 					},
 				)
 				break
-			except (
-					ConnectionError,
-					Timeout
-
-			) as e:
-				await log(nc, LogLvl.DEBUG, "Ignored error during task scheduling")
+			except (ConnectionError, Timeout, NextcloudException) as e:
+				if not is_server_unavailable(e):
+					raise
+				await log(nc, LogLvl.DEBUG, f"Ignored error during task scheduling: {e}")
 				i += 1
-				await asyncio.sleep(1)
+				await asyncio.sleep(min(2 ** i, SCHEDULE_MAX_WAIT))
 				continue
 
 		if i >= 20:
-			raise Exception("Failed to schedule task")
+			raise UserFacingError("Failed to schedule task", NEXTCLOUD_UNAVAILABLE_MESSAGE)
 
 		try:
 			task = Response.model_validate(response).task
@@ -211,19 +214,16 @@ class ChatWithNextcloud(BaseChatModel):
 		nc = self.nc
 		try:
 			response = await nc.ocs("GET", f"/ocs/v1.php/taskprocessing/task/{task_id}")
-		except (
-				ConnectionError,
-				Timeout
-		) as e:
-			await log(nc, LogLvl.DEBUG, "Ignored error during task polling")
-			await asyncio.sleep(wait_time)
-			raise
-		except NextcloudException as e:
-			if e.status_code == 429:
+		except (ConnectionError, Timeout, NextcloudException) as e:
+			if not is_server_unavailable(e):
+				raise Exception("Nextcloud error when polling task") from e
+			if getattr(e, 'status_code', None) == 429:
 				await log(nc, LogLvl.INFO, "Rate limited during task polling, waiting 10s more")
 				await asyncio.sleep(10)
-				raise
-			raise Exception("Nextcloud error when polling task") from e
+			else:
+				await log(nc, LogLvl.DEBUG, f"Ignored error during task polling: {e}")
+				await asyncio.sleep(wait_time)
+			raise
 
 		try:
 			task = Response.model_validate(response).task
@@ -347,6 +347,7 @@ class ChatWithNextcloud(BaseChatModel):
 		task = await self._schedule_task(task_input)
 
 		i = 0
+		unavailable = False
 		wait_time = self.POLL_WAIT_TIME
 		# wait for TIMEOUT (one i ^= wait_time sec)
 		while task.status != "STATUS_SUCCESSFUL" and task.status != "STATUS_FAILED" and i < self.TIMEOUT / wait_time:
@@ -354,18 +355,19 @@ class ChatWithNextcloud(BaseChatModel):
 			i += 1
 			try:
 				task = await self._poll_task(task.id, wait_time)
-			except (ConnectionError, Timeout):
-				i += 1
+				unavailable = False
+			except (ConnectionError, Timeout, NextcloudException) as e:
+				if not is_server_unavailable(e):
+					raise
+				unavailable = True
+				i += 2 if getattr(e, 'status_code', None) == 429 else 1
 				continue
-			except NextcloudException as e:
-				if e.status_code == 429:
-					i += 2
-					continue
-				raise
 
 		if task.status == "STATUS_FAILED":
 			raise task_failed_error(task)
 
+		if unavailable:
+			raise UserFacingError("Nextcloud did not answer while polling the task", NEXTCLOUD_UNAVAILABLE_MESSAGE)
 		if task.status in ("STATUS_RUNNING", "STATUS_SCHEDULED"):
 			raise UserFacingError(
 				"Nextcloud TaskProcessing Task timed out",
@@ -388,6 +390,7 @@ class ChatWithNextcloud(BaseChatModel):
 		streaming_supported = False
 		yielded_chunk = False
 		i = 0
+		unavailable = False
 		wait_time = self.STREAMING_POLL_WAIT_TIME
 
 		while task.status not in ("STATUS_SUCCESSFUL", "STATUS_FAILED") and i < self.TIMEOUT / wait_time:
@@ -395,14 +398,13 @@ class ChatWithNextcloud(BaseChatModel):
 			i += 1
 			try:
 				task = await self._poll_task(task.id, wait_time)
-			except (ConnectionError, Timeout):
-				i += 1
+				unavailable = False
+			except (ConnectionError, Timeout, NextcloudException) as e:
+				if not is_server_unavailable(e):
+					raise
+				unavailable = True
+				i += 10 if getattr(e, 'status_code', None) == 429 else 1
 				continue
-			except NextcloudException as e:
-				if e.status_code == 429:
-					i += 10
-					continue
-				raise
 
 			current_output = self._task_output_text(task)
 			if task.status == "STATUS_RUNNING" and current_output is not None:
@@ -416,6 +418,8 @@ class ChatWithNextcloud(BaseChatModel):
 		if task.status == "STATUS_FAILED":
 			raise task_failed_error(task)
 
+		if unavailable:
+			raise UserFacingError("Nextcloud did not answer while polling the task", NEXTCLOUD_UNAVAILABLE_MESSAGE)
 		if task.status in ("STATUS_RUNNING", "STATUS_SCHEDULED"):
 			raise UserFacingError(
 				"Nextcloud TaskProcessing Task timed out",
