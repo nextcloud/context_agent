@@ -105,11 +105,13 @@ async def _comments_since(nc, path: str, since: int) -> list:
 async def get_tools(nc: AsyncNextcloudApp):
 
 	DECK_API = f"{nc.app_cfg.endpoint}/index.php/apps/deck/api/v1.0"
+	DECK_INTERNAL = f"{nc.app_cfg.endpoint}/index.php/apps/deck"
 	DECK_HEADERS = {"Content-Type": "application/json", "OCS-APIREQUEST": "true"}
 
-	async def deck_request(method, path, payload=None, headers=None):
+	async def deck_request(method, path, payload=None, headers=None, *, internal=False):
+		base = DECK_INTERNAL if internal else DECK_API
 		response = await nc_request(
-			nc, method, f"{DECK_API}{path}", headers={**DECK_HEADERS, **(headers or {})}, json=payload,
+			nc, method, f"{base}{path}", headers={**DECK_HEADERS, **(headers or {})}, json=payload,
 		)
 		if response.status_code >= 400:
 			# Deck explains what went wrong in a JSON body; pass that on rather than
@@ -702,10 +704,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 		# board this call was classified against and without carrying its labels over.
 		if not any(stack.get('id') == target_stack_id for stack in await deck_request('GET', f'/boards/{board_id}/stacks')):
 			raise ValueError(f'Board {board_id} has no stack with id {target_stack_id}')
-		return json.dumps(await deck_request('PUT', f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}/reorder', {
+		# The stack-scoped API route binds stackId from the URL and can report
+		# success while leaving the card in its original stack. Use Deck's
+		# unscoped reorder route, which reads the target stackId from the body.
+		result = await deck_request('PUT', f'/cards/{card_id}/reorder', {
 			'stackId': target_stack_id,
 			'order': 999,
-		}))
+		}, internal=True)
+		# The scoped GET can resolve a card by ID even when its stack path is
+		# wrong. Check the returned identity and stack before claiming success.
+		card = await deck_request('GET', f'/boards/{board_id}/stacks/{target_stack_id}/cards/{card_id}')
+		if not isinstance(card, dict) or card.get('id') != card_id or card.get('stackId') != target_stack_id:
+			raise ValueError(f'Deck did not move card {card_id} to stack {target_stack_id}')
+		return json.dumps(result)
 
 	@tool
 	@impulse(board_radius)
