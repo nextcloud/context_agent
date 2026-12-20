@@ -256,6 +256,34 @@ def test_recurrence_exception_keeps_its_times():
 	assert "DUE:20261229T140000Z" in todo.data, todo.data
 
 
+def test_exception_due_date_only_keeps_requested_day():
+	series = (
+		"BEGIN:VCALENDAR\r\n"
+		"VERSION:2.0\r\n"
+		"PRODID:-//Nextcloud Tasks//EN\r\n"
+		"BEGIN:VTODO\r\n"
+		"UID:task-recur\r\n"
+		"DTSTAMP:20261201T000000Z\r\n"
+		"SUMMARY:series\r\n"
+		"DUE;VALUE=DATE:20261226\r\n"
+		"END:VTODO\r\n"
+		"BEGIN:VTODO\r\n"
+		"UID:task-recur\r\n"
+		"DTSTAMP:20261201T000000Z\r\n"
+		"RECURRENCE-ID;VALUE=DATE:20261228\r\n"
+		"DUE;VALUE=DATE:20261228\r\n"
+		"END:VTODO\r\n"
+		"END:VCALENDAR\r\n"
+	)
+	todo = _FakeTodo(series)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	# Tokyo is +9: local midnight serializes to the previous UTC date, and ics
+	# keeps the exception (last VTODO of the shared UID) rather than the master
+	assert update(calendar_name="Personal", task_uid="task-recur", due_date="2027-01-10", timezone="Asia/Tokyo") is True
+	assert "DUE;VALUE=DATE:20270110" in todo.data, todo.data
+	assert "DUE:20270109T" not in todo.data, todo.data
+
+
 if __name__ == "__main__":
 	for name, fn in sorted(list(globals().items())):
 		if name.startswith("test_") and callable(fn):
