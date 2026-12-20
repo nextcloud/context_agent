@@ -10,7 +10,7 @@ from typing import Optional
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
 import pytz
-from icalendar import Event as ICalendarEvent, vCalAddress, vRecur, vText
+from icalendar import Calendar as ICal, Event as ICalendarEvent, vCalAddress, vDDDTypes, vRecur, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -130,17 +130,64 @@ def _when(start: date | datetime, end: date | datetime, tz) -> str:
 	return f"from {weekday_date(start)}, {_clock(start)} to {weekday_date(end)}, {_clock(end)} ({tz.zone})"
 
 
+def _allday_task_date_props(ical_data: str) -> set:
+	"""(uid, property name) pairs carrying a plain DATE in the raw calendar data.
+
+	Parsing the component keeps folded lines, lowercase names and extension
+	parameters visible, which a text scan would miss.
+	"""
+	try:
+		parsed = ICal.from_ical(ical_data)
+	except Exception:
+		return set()
+	props = set()
+	for todo in parsed.walk("VTODO"):
+		uid = str(todo.get("UID", ""))
+		for name in ("DUE", "DTSTART"):
+			if name in todo:
+				decoded = todo.decoded(name)
+				if isinstance(decoded, date) and not isinstance(decoded, datetime):
+					props.add((uid, name))
+	return props
+
+
 def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False) -> str:
 	"""Put back the VALUE=DATE tag that the ics round-trip drops.
 
 	A DATE-typed DUE/DTSTART comes back as a midnight-UTC datetime, which turns an
-	all-day task into a timed one and can shift the day in non-UTC zones.
+	all-day task into a timed one and can shift the day in non-UTC zones. The
+	rewrite goes through the parsed component so only the task"s own properties
+	change, never description text that happens to contain a serialized date.
+
+	CalDAV rejects a DATE and DATE-TIME mix on one task: a member that is a real
+	datetime after the edit (like a newly set timed due) keeps the whole task
+	timed instead of having its date-only sibling restored.
 	"""
-	for prop, ymd in re.findall(r'\b(DUE|DTSTART);VALUE=DATE:(\d{8})', ical_data):
-		if keep_due_datetime and prop == 'DUE':
+	wanted = _allday_task_date_props(ical_data)
+	if not wanted:
+		return serialized
+	try:
+		parsed = ICal.from_ical(serialized)
+	except Exception:
+		return serialized
+	changed = False
+	for todo in parsed.walk("VTODO"):
+		uid = str(todo.get("UID", ""))
+		names = [name for name in ("DUE", "DTSTART") if name in todo]
+		candidates = [
+			name for name in names
+			if (uid, name) in wanted and isinstance(todo.decoded(name), datetime)
+		]
+		if keep_due_datetime:
+			candidates = [name for name in candidates if name != "DUE"]
+		# a real timed member keeps the task timed; restoring the rest to dates
+		# would mix the value types CalDAV rejects
+		if any(isinstance(todo.decoded(name), datetime) and name not in candidates for name in names):
 			continue
-		serialized = serialized.replace(f'{prop}:{ymd}T000000Z', f'{prop};VALUE=DATE:{ymd}')
-	return serialized
+		for name in candidates:
+			todo[name] = vDDDTypes(todo.decoded(name).date())
+			changed = True
+	return parsed.to_ical().decode("utf-8") if changed else serialized
 
 
 async def get_tools(nc: AsyncNextcloudApp):

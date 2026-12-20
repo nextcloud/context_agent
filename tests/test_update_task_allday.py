@@ -149,6 +149,56 @@ def test_timed_due_untouched():
 	assert "DUE:20261225T140000Z" in todo.data, todo.data
 
 
+def test_folded_lowercase_and_params_allday_due():
+	folded = ALLDAY_TODO.replace(
+		"DUE;VALUE=DATE:20261225\r\n",
+		"due;value=date;x-custom=1:20261\r\n 225\r\n",
+	)
+	todo = _FakeTodo(folded)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", title="folded") is True
+	assert todo.data.upper().count("DUE") >= 1, todo.data
+	assert "DUE;VALUE=DATE:20261225" in todo.data.upper(), todo.data
+
+
+def test_description_text_is_not_rewritten():
+	with_note = ALLDAY_TODO.replace(
+		"SUMMARY:buy presents\r\n",
+		"SUMMARY:buy presents\r\nDESCRIPTION:remember DUE:20261225T000000Z literally\r\n",
+	)
+	todo = _FakeTodo(with_note)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", title="keep note") is True
+	assert "DUE:20261225T000000Z" in todo.data, todo.data
+	assert "DUE;VALUE=DATE:20261225" in todo.data, todo.data
+
+
+def test_timed_due_on_allday_start_stays_consistent():
+	both = ALLDAY_TODO.replace(
+		"SUMMARY:buy presents\r\n",
+		"SUMMARY:buy presents\r\nDTSTART;VALUE=DATE:20261224\r\n",
+	)
+	todo = _FakeTodo(both)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", due_date="2027-01-10", due_time="9:00 AM", timezone="Europe/Berlin") is True
+	# CalDAV rejects a DATE + DATE-TIME mix: the timed due migrates the start
+	assert "DUE;VALUE=DATE" not in todo.data, todo.data
+	assert "DTSTART;VALUE=DATE" not in todo.data, todo.data
+	assert "DTSTART:" in todo.data and "DUE:20270110T" in todo.data, todo.data
+
+
+def test_start_and_due_both_restored():
+	both = ALLDAY_TODO.replace(
+		"SUMMARY:buy presents\r\n",
+		"SUMMARY:buy presents\r\nDTSTART;VALUE=DATE:20261224\r\n",
+	)
+	todo = _FakeTodo(both)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", title="keep both") is True
+	assert "DUE;VALUE=DATE:20261225" in todo.data, todo.data
+	assert "DTSTART;VALUE=DATE:20261224" in todo.data, todo.data
+
+
 if __name__ == "__main__":
 	for name, fn in sorted(list(globals().items())):
 		if name.startswith("test_") and callable(fn):
