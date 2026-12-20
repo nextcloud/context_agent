@@ -130,6 +130,19 @@ def _when(start: date | datetime, end: date | datetime, tz) -> str:
 	return f"from {weekday_date(start)}, {_clock(start)} to {weekday_date(end)}, {_clock(end)} ({tz.zone})"
 
 
+def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False) -> str:
+	"""Put back the VALUE=DATE tag that the ics round-trip drops.
+
+	A DATE-typed DUE/DTSTART comes back as a midnight-UTC datetime, which turns an
+	all-day task into a timed one and can shift the day in non-UTC zones.
+	"""
+	for prop, ymd in re.findall(r'\b(DUE|DTSTART);VALUE=DATE:(\d{8})', ical_data):
+		if keep_due_datetime and prop == 'DUE':
+			continue
+		serialized = serialized.replace(f'{prop}:{ymd}T000000Z', f'{prop};VALUE=DATE:{ymd}')
+	return serialized
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 	# Shared with all calendar tools of the user, and closed together with nc
 	ncSync = await sync_client(nc)
@@ -549,7 +562,7 @@ END:VCALENDAR
 						ics_todo.completed = datetime.now(timezone.utc)
 
 						# Serialize and save
-						todo.data = str(parsed_cal)
+						todo.data = _restore_allday_date_props(ical_data, str(parsed_cal))
 						todo.save()
 						return True
 			except:
@@ -607,7 +620,7 @@ END:VCALENDAR
 							ics_todo.due = due_datetime
 
 						# Serialize and save
-						todo.data = str(parsed_cal)
+						todo.data = _restore_allday_date_props(ical_data, str(parsed_cal), keep_due_datetime=bool(due_date))
 						todo.save()
 						return True
 			except:
