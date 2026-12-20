@@ -199,6 +199,63 @@ def test_start_and_due_both_restored():
 	assert "DTSTART;VALUE=DATE:20261224" in todo.data, todo.data
 
 
+def test_timed_due_pins_start_to_local_midnight():
+	both = ALLDAY_TODO.replace(
+		"SUMMARY:buy presents\r\n",
+		"SUMMARY:buy presents\r\nDTSTART;VALUE=DATE:20261224\r\n",
+	)
+	todo = _FakeTodo(both)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", due_date="2026-12-26", due_time="9:00 AM", timezone="America/Los_Angeles") is True
+	# Dec 24 midnight in Los Angeles is 08:00Z; the UTC-midnight serialization
+	# ics produces would fall on Dec 23 local
+	assert "DTSTART:20261224T080000Z" in todo.data, todo.data
+	assert "DUE:20261226T170000Z" in todo.data, todo.data
+
+
+def test_due_date_only_keeps_allday_due():
+	todo = _FakeTodo(ALLDAY_TODO)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", due_date="2027-01-10", timezone="Europe/Berlin") is True
+	assert "DUE;VALUE=DATE:20270110" in todo.data, todo.data
+
+
+def test_new_due_date_only_serializes_as_date():
+	no_due = ALLDAY_TODO.replace("DUE;VALUE=DATE:20261225\r\n", "")
+	todo = _FakeTodo(no_due)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", due_date="2027-01-10", timezone="Europe/Berlin") is True
+	assert "DUE;VALUE=DATE:20270110" in todo.data, todo.data
+
+
+def test_recurrence_exception_keeps_its_times():
+	series = (
+		"BEGIN:VCALENDAR\r\n"
+		"VERSION:2.0\r\n"
+		"PRODID:-//Nextcloud Tasks//EN\r\n"
+		"BEGIN:VTODO\r\n"
+		"UID:task-recur\r\n"
+		"DTSTAMP:20261201T000000Z\r\n"
+		"SUMMARY:series\r\n"
+		"DTSTART;VALUE=DATE:20261225\r\n"
+		"DUE;VALUE=DATE:20261226\r\n"
+		"END:VTODO\r\n"
+		"BEGIN:VTODO\r\n"
+		"UID:task-recur\r\n"
+		"DTSTAMP:20261201T000000Z\r\n"
+		"RECURRENCE-ID:20261228T000000Z\r\n"
+		"DTSTART:20261228T130000Z\r\n"
+		"DUE:20261229T140000Z\r\n"
+		"END:VTODO\r\n"
+		"END:VCALENDAR\r\n"
+	)
+	todo = _FakeTodo(series)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-recur", title="renamed") is True
+	assert "DTSTART:20261228T130000Z" in todo.data, todo.data
+	assert "DUE:20261229T140000Z" in todo.data, todo.data
+
+
 if __name__ == "__main__":
 	for name, fn in sorted(list(globals().items())):
 		if name.startswith("test_") and callable(fn):

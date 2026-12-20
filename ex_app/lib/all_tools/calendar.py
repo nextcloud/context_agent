@@ -131,10 +131,12 @@ def _when(start: date | datetime, end: date | datetime, tz) -> str:
 
 
 def _allday_task_date_props(ical_data: str) -> set:
-	"""(uid, property name) pairs carrying a plain DATE in the raw calendar data.
+	"""(uid, recurrence-id, property name) triples carrying a plain DATE in the raw calendar data.
 
 	Parsing the component keeps folded lines, lowercase names and extension
-	parameters visible, which a text scan would miss.
+	parameters visible, which a text scan would miss. A recurring task's master
+	and its exceptions share the UID, so RECURRENCE-ID is part of the key — an
+	all-day master must not mark a timed exception's properties as dates.
 	"""
 	try:
 		parsed = ICal.from_ical(ical_data)
@@ -143,28 +145,32 @@ def _allday_task_date_props(ical_data: str) -> set:
 	props = set()
 	for todo in parsed.walk("VTODO"):
 		uid = str(todo.get("UID", ""))
+		rid = str(todo.decoded("RECURRENCE-ID")) if "RECURRENCE-ID" in todo else ""
 		for name in ("DUE", "DTSTART"):
 			if name in todo:
 				decoded = todo.decoded(name)
 				if isinstance(decoded, date) and not isinstance(decoded, datetime):
-					props.add((uid, name))
+					props.add((uid, rid, name))
 	return props
 
 
-def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False) -> str:
+def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False, due_as_date: Optional[date] = None, local_tz=None) -> str:
 	"""Put back the VALUE=DATE tag that the ics round-trip drops.
 
 	A DATE-typed DUE/DTSTART comes back as a midnight-UTC datetime, which turns an
 	all-day task into a timed one and can shift the day in non-UTC zones. The
-	rewrite goes through the parsed component so only the task"s own properties
-	change, never description text that happens to contain a serialized date.
+	rewrite goes through the parsed component so only the component's own
+	properties change, never description text that happens to contain a
+	serialized date.
 
 	CalDAV rejects a DATE and DATE-TIME mix on one task: a member that is a real
 	datetime after the edit (like a newly set timed due) keeps the whole task
-	timed instead of having its date-only sibling restored.
+	timed instead of having its date-only sibling restored. Those former dates
+	are re-pinned to midnight in the task's zone: the UTC instant the serializer
+	produced lands on the previous local day west of Greenwich.
 	"""
 	wanted = _allday_task_date_props(ical_data)
-	if not wanted:
+	if not wanted and due_as_date is None:
 		return serialized
 	try:
 		parsed = ICal.from_ical(serialized)
@@ -173,19 +179,35 @@ def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetim
 	changed = False
 	for todo in parsed.walk("VTODO"):
 		uid = str(todo.get("UID", ""))
+		rid = str(todo.decoded("RECURRENCE-ID")) if "RECURRENCE-ID" in todo else ""
 		names = [name for name in ("DUE", "DTSTART") if name in todo]
 		candidates = [
 			name for name in names
-			if (uid, name) in wanted and isinstance(todo.decoded(name), datetime)
+			if (uid, rid, name) in wanted and isinstance(todo.decoded(name), datetime)
 		]
 		if keep_due_datetime:
 			candidates = [name for name in candidates if name != "DUE"]
+		# a day-level due set by the caller stays a DATE even when the original
+		# task had no such property to restore from
+		force_due = (
+			due_as_date is not None and rid == "" and "DUE" in names
+			and isinstance(todo.decoded("DUE"), datetime)
+		)
+		if force_due and "DUE" not in candidates:
+			candidates.append("DUE")
 		# a real timed member keeps the task timed; restoring the rest to dates
 		# would mix the value types CalDAV rejects
 		if any(isinstance(todo.decoded(name), datetime) and name not in candidates for name in names):
+			if local_tz is not None:
+				for name in candidates:
+					day = due_as_date if name == "DUE" and force_due else todo.decoded(name).date()
+					midnight = local_tz.localize(datetime.combine(day, datetime.min.time()))
+					todo[name] = vDDDTypes(midnight.astimezone(timezone.utc))
+					changed = True
 			continue
 		for name in candidates:
-			todo[name] = vDDDTypes(todo.decoded(name).date())
+			day = due_as_date if name == "DUE" and force_due else todo.decoded(name).date()
+			todo[name] = vDDDTypes(day)
 			changed = True
 	return parsed.to_ical().decode("utf-8") if changed else serialized
 
@@ -667,7 +689,13 @@ END:VCALENDAR
 							ics_todo.due = due_datetime
 
 						# Serialize and save
-						todo.data = _restore_allday_date_props(ical_data, str(parsed_cal), keep_due_datetime=bool(due_date))
+						todo.data = _restore_allday_date_props(
+							ical_data,
+							str(parsed_cal),
+							keep_due_datetime=bool(due_date and due_time),
+							due_as_date=parsed_date.date() if due_date and not due_time else None,
+							local_tz=tz,
+						)
 						todo.save()
 						return True
 			except:
