@@ -154,7 +154,7 @@ def _allday_task_date_props(ical_data: str) -> set:
 	return props
 
 
-def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False, due_as_date: Optional[date] = None, local_tz=None) -> str:
+def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False, due_as_date: Optional[date] = None, due_instant: Optional[datetime] = None, local_tz=None) -> str:
 	"""Put back the VALUE=DATE tag that the ics round-trip drops.
 
 	A DATE-typed DUE/DTSTART comes back as a midnight-UTC datetime, which turns an
@@ -187,11 +187,14 @@ def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetim
 		]
 		if keep_due_datetime:
 			candidates = [name for name in candidates if name != "DUE"]
-		# a day-level due set by the caller stays a DATE even when the original
-		# task had no such property to restore from
+		# A day-level due set by the caller stays a DATE even when the original
+		# task had no such property to restore from. The component ics edited —
+		# the master or a recurrence exception sharing its UID — is the one
+		# whose serialized due instant equals the value just assigned.
 		force_due = (
-			due_as_date is not None and rid == "" and "DUE" in names
+			due_as_date is not None and "DUE" in names
 			and isinstance(todo.decoded("DUE"), datetime)
+			and due_instant is not None and todo.decoded("DUE") == due_instant
 		)
 		if force_due and "DUE" not in candidates:
 			candidates.append("DUE")
@@ -694,6 +697,7 @@ END:VCALENDAR
 							str(parsed_cal),
 							keep_due_datetime=bool(due_date and due_time),
 							due_as_date=parsed_date.date() if due_date and not due_time else None,
+							due_instant=due_datetime if due_date else None,
 							local_tz=tz,
 						)
 						todo.save()
