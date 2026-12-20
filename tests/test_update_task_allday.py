@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""update_task and complete_task must keep the all-day VALUE=DATE tag on DUE/DTSTART.
+
+The ics round-trip flattens DATE-typed properties to a midnight-UTC datetime, so
+editing an all-day task's title turned its due date into a timed midnight and the
+day could shift back in non-UTC zones (issue #391).
+
+Run standalone:
+
+	PYTHONPATH=. python tests/test_update_task_allday.py
+
+or via pytest when available. The network layer is stubbed with fakes.
+"""
+import asyncio
+import inspect
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from ex_app.lib.all_tools import calendar as cal  # noqa: E402
+from ex_app.lib import nc_clients  # noqa: E402
+
+ALLDAY_TODO = (
+	"BEGIN:VCALENDAR\r\n"
+	"VERSION:2.0\r\n"
+	"PRODID:-//Nextcloud Tasks//EN\r\n"
+	"BEGIN:VTODO\r\n"
+	"UID:task-allday\r\n"
+	"DTSTAMP:20261201T000000Z\r\n"
+	"SUMMARY:buy presents\r\n"
+	"DUE;VALUE=DATE:20261225\r\n"
+	"END:VTODO\r\n"
+	"END:VCALENDAR\r\n"
+)
+
+TIMED_TODO = (
+	"BEGIN:VCALENDAR\r\n"
+	"VERSION:2.0\r\n"
+	"PRODID:-//Nextcloud Tasks//EN\r\n"
+	"BEGIN:VTODO\r\n"
+	"UID:task-timed\r\n"
+	"DTSTAMP:20261201T000000Z\r\n"
+	"SUMMARY:call dentist\r\n"
+	"DUE:20261225T140000Z\r\n"
+	"END:VTODO\r\n"
+	"END:VCALENDAR\r\n"
+)
+
+
+class _FakeTodo:
+	def __init__(self, data):
+		self.data = data
+		self.saved = False
+
+	def save(self):
+		self.saved = True
+
+
+class _FakeCalendar:
+	name = "Personal"
+
+	def __init__(self, todos):
+		self._todos = todos
+
+	def todos(self):
+		return self._todos
+
+
+class _FakePrincipal:
+	def __init__(self, calendars):
+		self._calendars = calendars
+
+	def calendars(self):
+		return self._calendars
+
+
+class _FakeCal:
+	def __init__(self, calendars):
+		self._calendars = calendars
+
+	def principal(self):
+		return _FakePrincipal(self._calendars)
+
+
+class _FakeNcSync:
+	def __init__(self, calendars):
+		self.cal = _FakeCal(calendars)
+
+	def set_user(self, user):
+		pass
+
+
+class _FakeNcAsync:
+	@property
+	def user(self):
+		async def _u():
+			return "allday-test"
+
+		return _u()
+
+
+def _sync_fn(tool_name, sync_name, todos):
+	nc_clients.NextcloudApp = lambda: _FakeNcSync([_FakeCalendar(todos)])
+	tools = asyncio.run(cal.get_tools(_FakeNcAsync()))
+	by_name = {t.name: t for t in tools}
+	wrapper = getattr(by_name[tool_name], "coroutine", None) or by_name[tool_name].func
+	return inspect.getclosurevars(wrapper).nonlocals[sync_name]
+
+
+def test_update_title_keeps_allday_due():
+	todo = _FakeTodo(ALLDAY_TODO)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", title="buy gifts") is True
+	assert todo.saved
+	assert "DUE;VALUE=DATE:20261225" in todo.data, todo.data
+	assert "SUMMARY:buy gifts" in todo.data, todo.data
+
+
+def test_complete_keeps_allday_due():
+	todo = _FakeTodo(ALLDAY_TODO)
+	complete = _sync_fn("complete_task", "complete_task_sync", [todo])
+	assert complete(calendar_name="Personal", task_uid="task-allday") is True
+	assert "DUE;VALUE=DATE:20261225" in todo.data, todo.data
+	assert "COMPLETED" in todo.data, todo.data
+
+
+def test_new_due_replaces_allday_with_timed():
+	todo = _FakeTodo(ALLDAY_TODO)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", due_date="2027-01-10", due_time="9:00 AM", timezone="Europe/Berlin") is True
+	assert "DUE;VALUE=DATE" not in todo.data, todo.data
+	assert "DUE:20270110T" in todo.data, todo.data
+
+
+def test_timed_midnight_utc_due_stays_timed():
+	timed_midnight = ALLDAY_TODO.replace("DUE;VALUE=DATE:20261225", "DUE:20261225T000000Z")
+	todo = _FakeTodo(timed_midnight)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-allday", title="still timed") is True
+	assert "DUE;VALUE=DATE" not in todo.data, todo.data
+
+
+def test_timed_due_untouched():
+	todo = _FakeTodo(TIMED_TODO)
+	update = _sync_fn("update_task", "update_task_sync", [todo])
+	assert update(calendar_name="Personal", task_uid="task-timed", title="call doctor") is True
+	assert "DUE:20261225T140000Z" in todo.data, todo.data
+
+
+if __name__ == "__main__":
+	for name, fn in sorted(list(globals().items())):
+		if name.startswith("test_") and callable(fn):
+			fn()
+			print(f"ok {name}")
