@@ -148,7 +148,9 @@ def test_long_matching_lines_stop_at_the_output_limit():
 	assert lines[0] == '50 matching lines in /long.log:', lines[0]
 	shown = sum(1 for line in lines[1:-1] if ': budget' in line)
 	assert 0 < shown < 50, shown
-	assert lines[-1] == f'(only the first {shown} are shown, search for a more specific text)', lines[-1]
+	assert lines[-1] == (
+		f'(only the first {shown} are shown, search for a more specific text or with fewer context_lines)'
+	), lines[-1]
 	assert len(result) < files_lib.SEARCH_MAX_OUTPUT_LENGTH + 10 * files_lib.SEARCH_MAX_LINE_LENGTH, len(result)
 
 

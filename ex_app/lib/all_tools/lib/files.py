@@ -296,10 +296,16 @@ async def get_file_contents(nc: AsyncNextcloudApp, fsnode: FsNode) -> str:
 		# The limit is for the text, a PDF is often much larger than its text
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
-			raise RuntimeError(f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}')
+			raise RuntimeError(
+				f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, '
+				f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+			)
 		return text
 	if fsnode.info.content_length > MAX_FILE_SIZE:
-		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}')
+		raise RuntimeError(
+			f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, '
+			f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+		)
 	if not any(t in fsnode.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS):
 		raise RuntimeError(f'File id {fsnode.info.fileid} is of content type {fsnode.info.mimetype} so cannot be displayed as text')
 	files_handle = AsyncFilesAPI(nc._session)
@@ -486,5 +492,9 @@ async def find_text_in_file(nc: AsyncNextcloudApp, file_path: str, text: str, co
 		return f'No matches in {file_path}.'
 	output = [f'{count} matching lines in {file_path}:', *lines]
 	if shown < count:
-		output.append(f'(only the first {shown} are shown, search for a more specific text)')
+		advice = 'search for a more specific text'
+		# Cut by the output length, not by the number of matches
+		if shown < SEARCH_MAX_MATCHES and context_lines:
+			advice += ' or with fewer context_lines'
+		output.append(f'(only the first {shown} are shown, {advice})')
 	return '\n'.join(output)
