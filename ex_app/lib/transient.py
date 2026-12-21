@@ -15,9 +15,10 @@ from niquests import ConnectionError, ReadTimeout, Timeout
 
 from ex_app.lib.logger import logger
 
-# 408 is what nc_py_api raises when a request times out, 429 is Nextcloud's rate limit
-TIMEOUT_STATUS_CODE = 408
-TRANSIENT_STATUS_CODES = {TIMEOUT_STATUS_CODE, 429, 500, 502, 503, 504}
+# 408 is what nc_py_api raises when a request times out, 504 is a proxy that stopped waiting
+# for Nextcloud: either way the request may have been handled. 429 is Nextcloud's rate limit.
+TIMEOUT_STATUS_CODES = {408, 504}
+TRANSIENT_STATUS_CODES = TIMEOUT_STATUS_CODES | {429, 500, 502, 503}
 
 # Seconds to wait before each retry. They add up to about 4 minutes, which also outlasts
 # the rate limit on scheduling tasks (20 per 2 minutes and user).
@@ -32,7 +33,7 @@ def is_timeout(e: BaseException) -> bool:
 	A connect timeout is no such case: the request was never sent.
 	"""
 	if isinstance(e, NextcloudException):
-		return e.status_code == TIMEOUT_STATUS_CODE
+		return e.status_code in TIMEOUT_STATUS_CODES
 	return isinstance(e, ReadTimeout)
 
 

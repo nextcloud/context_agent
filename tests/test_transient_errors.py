@@ -273,6 +273,27 @@ def test_scheduling_is_not_repeated_after_a_timeout():
 	assert len(nc.posted("/ocs/v1.php/taskprocessing/schedule")) == 1
 
 
+def test_scheduling_is_not_repeated_after_a_gateway_timeout():
+	# the proxy stopped waiting, Nextcloud may have scheduled the task anyway
+	nc = FakeNextcloud({"/ocs/v1.php/taskprocessing/schedule": [NextcloudException(504, reason="Gateway Timeout")]})
+	model = ChatWithNextcloud.model_construct(nc=nc)
+	original = nc_model.log
+
+	async def quiet_log(nc, level, content):
+		pass
+
+	nc_model.log = quiet_log
+	try:
+		run(model._schedule_task({"input": "hello"}))
+		raise AssertionError("expected scheduling to fail")
+	except Exception as e:
+		assert str(e) == "Failed to schedule task"
+	finally:
+		nc_model.log = original
+
+	assert len(nc.posted("/ocs/v1.php/taskprocessing/schedule")) == 1
+
+
 def test_scheduling_is_repeated_after_a_connect_timeout():
 	schedule_url = "/ocs/v1.php/taskprocessing/schedule"
 	nc = FakeNextcloud({schedule_url: [ConnectTimeout("connect timed out"), {"task": {"id": 1, "status": "STATUS_SCHEDULED"}}]})
