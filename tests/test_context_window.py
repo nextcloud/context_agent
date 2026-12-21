@@ -758,3 +758,303 @@ def test_shortening_a_large_json_result_is_fast():
     assert time.perf_counter() - start < 5
     assert len(result) <= 20000
     json.loads(result)
+
+
+def test_capped_json_is_replayed_from_the_original_when_the_budget_grows():
+    output = json.dumps({"tickets": [{"id": i} for i in range(1200)]})
+    messages = tool_turn(1, output)
+    first = select_context(messages[:-1], 8000, reserved_chars=12000, recall_sources={"lookup"})
+    assert first.tool_result_caps == {"tc1-0": 10000}
+    assert json.loads(first.model_messages[2].content)["tickets"][-1] == {"id": 1199}
+    follow = messages + [HumanMessage(content="follow up")]
+    again = select_context(follow, 8000, previous_caps=first.tool_result_caps)
+    assert again.model_messages[:3] == first.model_messages
+    assert again.kept[2].content == output
+    # A conversation without recorded caps still uses the original policy.
+    assert select_context(follow, 8000).model_messages == follow
+
+
+def test_replay_does_not_override_pressure_or_keep_caps_for_dropped_messages():
+    messages = tool_turn(1, "x" * 24000)
+    first = select_context(messages[:-1], 8000, recall_sources={"lookup"})
+    follow = messages + [HumanMessage(content="follow up")]
+    tight = select_context(follow, MIN_CONTEXT_BUDGET, previous_caps=first.tool_result_caps)
+    # Same cut as upstream, with the non-refetch marker for historical results.
+    assert tight.model_messages[2].content == truncate_text(messages[2].content, OLD_TOOL_OUTPUT_MAX_LENGTH, "lookup", False)
+    assert message_size(tight.model_messages[2]) <= OLD_TOOL_OUTPUT_MAX_LENGTH
+    long_history = messages + [HumanMessage(content="z" * 7500)]
+    trimmed = select_context(long_history, MIN_CONTEXT_BUDGET, previous_caps=first.tool_result_caps)
+    assert trimmed.dropped == messages
+    assert not trimmed.tool_result_caps
+    assert first.tool_result_caps == {"tc1-0": 16000}
+
+
+def test_replay_uses_message_ids_and_keeps_parallel_tool_results_separate():
+    messages = tool_turn(1, "small", calls=2)
+    messages[2].content = "x" * 20000
+    first = select_context(messages[:-1], 8000, recall_sources={"lookup"})
+    assert first.tool_result_caps == {"tc1-0": 16000}
+    other = tool_turn(2, "y" * 18000)
+    other[2].tool_call_id = messages[2].tool_call_id
+    other[1].tool_calls[0]["id"] = messages[2].tool_call_id
+    again = select_context(messages + other, 12000, previous_caps=first.tool_result_caps)
+    assert again.model_messages[:4] == first.model_messages
+    assert again.model_messages[-2] == other[2]
+
+
+def test_react_replays_capped_result_after_conversation_reload(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from langchain_core.tools import tool
+
+    from ex_app.lib import agent
+    from ex_app.lib.all_tools.lib.impulse import ConfirmationPolicy, always_allow
+    from ex_app.lib.nc_model import ChatWithNextcloud, Task
+
+    monkeypatch.setenv("CONTEXT_AGENT_RECALL_TOOLS", "lookup")
+    scheduled = []
+    reads = []
+
+    class TestClient(AsyncNextcloudApp):
+        @property
+        async def user(self):
+            return "tester"
+
+    @tool
+    @always_allow
+    def lookup() -> str:
+        """Fetch a synthetic report."""
+        reads.append(True)
+        return "report " * 8400 + "\nRecord 42: secret code DE73\n" + "report " * 5600
+
+    async def schedule(self, task_input, prefer_streaming=False):
+        scheduled.append(task_input)
+        output = {"output": "answer"}
+        if len(scheduled) == 1:
+            output = {"output": "", "tool_calls": [{"name": "lookup", "args": {}, "id": "c1"}]}
+        if len(scheduled) == 3:
+            output = {"output": "", "tool_calls": [
+                {"name": "recall_tool_result", "args": {"query": "Record 42"}, "id": "c2"}
+            ]}
+        return Task(id=len(scheduled), status="STATUS_SUCCESSFUL", output=output)
+
+    monkeypatch.setattr(agent, "get_tools", AsyncMock(return_value=[lookup]))
+    monkeypatch.setattr(agent, "get_confirmation_policy", AsyncMock(return_value=ConfirmationPolicy()))
+    monkeypatch.setattr(agent, "get_context_budget", AsyncMock(return_value=40000))
+    monkeypatch.setattr(agent, "user_timezone_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(ChatWithNextcloud, "_schedule_task", schedule)
+
+    def ask(question, token, client=TestClient):
+        task = {
+            "type": "core:contextagent:interaction",
+            "input": {"input": question, "confirmation": 1, "conversation_token": token},
+        }
+        return asyncio.run(agent.react(task, client()))["conversation_token"]
+
+    token = ask("fetch", "")
+    ask("Which code belongs to the hidden record?", token)
+    assert len(scheduled) == 4
+    sent = json.loads(scheduled[1]["tool_message"])[0]
+    assert "too large" in sent["content"]
+    history = [json.loads(row) for row in scheduled[2]["history"]]
+    assert history[2] == {"role": "tool", **sent}
+
+    assert "DE73" not in sent["content"]
+    assert len(reads) == 1
+    assert scheduled[3]["history"][:len(history)] == scheduled[2]["history"]
+    assert len({s["tools"] for s in scheduled}) == len({s["system_prompt"] for s in scheduled}) == 1
+    assert "DE73" in json.loads(scheduled[3]["tool_message"])[0]["content"]
+    schema = json.loads(scheduled[0]["tools"])[-1]["function"]["parameters"]
+    assert set(schema["properties"]) == {"query", "source", "occurrence"}
+
+    # Branch from the same token. Explicit references require no model round trip.
+    branch = ask("Please quote Record 42.", token)
+    assert len(scheduled) == 5
+    assert "DE73" in json.loads(scheduled[-1]["tool_message"])[0]["content"]
+    assert [json.loads(row) for row in scheduled[-1]["history"]][:4] == history[:4]
+    ask("Thanks", branch)
+    assert not scheduled[-1]["tool_message"]
+    assert scheduled[-1]["history"][:len(scheduled[-2]["history"])] == scheduled[-2]["history"]
+    assert "DE73" in json.loads(scheduled[-1]["history"][-2])["content"]
+    assert len(reads) == 1
+
+    class OtherClient(TestClient):
+        @property
+        async def user(self):
+            return "other"
+
+    import pytest
+    with pytest.raises(ValueError, match="different user"):
+        ask("Record 42", token, OtherClient)
+    assert len(scheduled) == 6
+
+    # No lookup when the extra exchange itself would exceed the remaining space.
+    available = 40000 * CHARS_PER_TOKEN - len(scheduled[2]["system_prompt"]) - len(scheduled[2]["tools"])
+    for msg in history:
+        available -= len(json.dumps(msg["content"], ensure_ascii=False))
+        if msg.get("tool_calls"):
+            available -= len(json.dumps(msg["tool_calls"], ensure_ascii=False))
+    ask("Record 42 " + "x" * (available - 70), token)
+    assert json.loads(scheduled[-1]["history"][2]) == history[2]
+    assert not scheduled[-1]["tool_message"]
+    monkeypatch.delenv("CONTEXT_AGENT_RECALL_TOOLS")
+    ask("Record 42", token)
+    assert not scheduled[-1]["tool_message"]
+    assert "recall_tool_result" not in scheduled[-1]["tools"]
+    assert "DE73" in json.loads(scheduled[-1]["history"][2])["content"]
+
+
+def test_recall_sizing_uses_already_shown_results_before_compacting():
+    messages = tool_turn(1, "".join(f"Case {i} | submitted for processing\n" for i in range(500)))
+    first = select_context(messages[:-1], MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    next_turn = messages + [HumanMessage(content="follow up")]
+    replay = select_context(next_turn, MIN_CONTEXT_BUDGET, previous_caps=first.tool_result_caps)
+    assert replay.model_messages[:3] == first.model_messages
+    assert replay.kept == next_turn
+    assert sum(map(message_size, replay.model_messages)) <= MIN_CONTEXT_BUDGET * CHARS_PER_TOKEN
+
+
+def test_recall_only_searches_retained_successful_results_of_enabled_tools():
+    from ex_app.lib.result_recall import recall_result
+
+    original = tool_turn(1, "A-100: one")[2]
+    state = {"messages": [original], "tool_result_caps": {}}
+    assert "error" in recall_result(state, {"lookup"}, "A-100")
+    state["tool_result_caps"][original.id] = 4000
+    assert "error" in recall_result(state, set(), "A-100")
+    assert "error" in recall_result(state, {"lookup"}, "A-100", source="other")
+    assert "error" in recall_result(state, {"lookup"}, "A-10")
+    assert "error" in recall_result(state, {"lookup"}, ".*")
+    assert "error" in recall_result(state, {"lookup"}, "")
+    assert "error" in recall_result(state, {"lookup"}, "A-100", occurrence=0)
+    assert recall_result(state, {"lookup"}, "a-100")["excerpt"] == original.content
+    original.status = "error"
+    assert "error" in recall_result(state, {"lookup"}, "A-100")
+
+
+def test_recall_does_not_guess_ambiguous_matches_or_repeat_ids():
+    from ex_app.lib.result_recall import recall_references, recall_result
+
+    first = tool_turn(1, "Ticket 12: a\nAuftrag #42: fertig")[2]
+    last = tool_turn(2, "Ticket 12: b\nINC-123: pending")[2]
+    state = {"messages": [first, last], "tool_result_caps": {first.id: 4000, last.id: 4000}}
+    assert not recall_references(state, {"lookup"}, "Ticket 12")
+    assert recall_result(state, {"lookup"}, "Ticket 12", occurrence=2)["excerpt"] == "Ticket 12: a"
+    messages = recall_references(state, {"lookup"}, "Auftrag #42, INC-123, inc-123?")
+    assert len(messages) == 3
+    assert [json.loads(m.content)["excerpt"] for m in messages[1:]] == ["Auftrag #42: fertig", "INC-123: pending"]
+    assert [m.tool_call_id for m in messages[1:]] == [c["id"] for c in messages[0].tool_calls]
+
+
+def test_recall_bounds_excerpts_in_long_lines_and_limits_automatic_work():
+    from ex_app.lib.result_recall import MAX_EXCERPT, recall_references, recall_result
+
+    raw = json.dumps({"items": [f"Ticket {i}" for i in range(3000)]})
+    msg = tool_turn(1, raw)[2]
+    state = {"messages": [msg], "tool_result_caps": {msg.id: 4000}}
+    result = recall_result(state, {"lookup"}, "Ticket 1598")
+    assert result["offset"] == raw.index("Ticket 1598")
+    assert "Ticket 1598" in result["excerpt"]
+    assert len(result["excerpt"]) <= MAX_EXCERPT
+    assert len(recall_references(state, {"lookup"}, ", ".join(f"Ticket {i}" for i in range(10)))) == 5
+
+
+def test_record_preview_is_opt_in_and_preserves_the_raw_result():
+    raw = "".join(f"Order {i:04} | confirmed for Tuesday\n" for i in range(500))
+    history = tool_turn(1, raw)[:-1]
+    normal = select_context(history, MIN_CONTEXT_BUDGET)
+    assert select_context(history, MIN_CONTEXT_BUDGET, recall_sources={"other"}) == normal
+    assert not normal.tool_result_caps
+    limited = select_context(history, MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert limited.tool_result_caps == {"tc1-0": OLD_TOOL_OUTPUT_MAX_LENGTH}
+    assert limited.kept == history
+    assert limited.kept[2].content == raw
+    assert message_size(limited.model_messages[2]) <= OLD_TOOL_OUTPUT_MAX_LENGTH
+    assert len(normal.model_messages[2].content) > OLD_TOOL_OUTPUT_MAX_LENGTH
+
+
+def test_record_preview_leaves_oversized_prose_and_repeated_headers_alone():
+    from ex_app.lib.result_recall import numbered_rows
+
+    assert numbered_rows("Header\n" + "".join(f"Report 3 | Parcel {i}: next\n" for i in range(4)))
+    for raw in ("long paragraph " * 1000, "Report 14 | repeated heading\n" * 500):
+        assert not numbered_rows(raw)
+        history = tool_turn(1, raw)[:-1]
+        assert select_context(history, MIN_CONTEXT_BUDGET, recall_sources={"lookup"}) == select_context(history, MIN_CONTEXT_BUDGET)
+
+
+def test_preview_keeps_the_regular_view_when_it_contains_an_extra_label():
+    raw = "".join(f"Item {i:03} | status approved for delivery\n" for i in range(350))
+    raw = raw.replace("Item 050 | status approved", "Item 050 | status rejected")
+    history = tool_turn(1, raw)[:-1]
+    regular = select_context(history, MIN_CONTEXT_BUDGET)
+    assert "rejected" in regular.model_messages[2].content
+    guarded = select_context(history, MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert guarded.model_messages == regular.model_messages
+    assert guarded.tool_result_caps == {"tc1-0": 4000}
+
+
+def test_first_read_can_supply_a_missing_record_without_replaying_old_results():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    raw = "".join(f"Order {i:04} | confirmed for Tuesday\n" for i in range(500))
+    old, new = tool_turn(1, raw), tool_turn(2, raw)[:-1]
+    new[0].content = "Please quote Order 0321"
+    selected = select_context(new, MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert "0321" not in selected.model_messages[2].content
+    caps = {**selected.tool_result_caps, old[2].id: 2000}
+    extra = recall_for_turn(old + new, caps, {"lookup"})
+    assert len(extra) == 2
+    assert "Order 0321" in json.loads(extra[1].content)["excerpt"]
+    assert not recall_for_turn(old + new + extra, caps, {"lookup"})
+    assert not recall_for_turn(old + new + extra + [new[0]], caps, {"lookup"})
+
+
+def test_keyword_lookup_requires_a_single_unambiguous_row():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    raw = "".join(f"Order {i:04} | approved for Tuesday\n" for i in range(500))
+    raw = raw.replace("0300 | approved", "0300 | rejected").replace("0301 | approved", "0301 | delayed")
+    messages = tool_turn(1, raw)
+    caps = {"tc1-0": 2000}
+
+    def search(text):
+        return recall_for_turn(messages + [HumanMessage(content=text)], caps, {"lookup"})
+
+    assert "Order 0300" in search("Which was rejected?")[1].content
+    assert not search("Which was approved?")
+    assert not search("Which was rejected or delayed?")
+    assert not search("Check Order 9999, which was rejected.")
+
+
+def test_strong_preview_rejects_numeric_outliers_and_missing_rows():
+    from ex_app.lib.result_recall import uniform_series
+
+    raw = "".join(f"Parcel {i:04} | Quantity 100 | in shipment\n" for i in range(380))
+    assert uniform_series(raw)
+    assert uniform_series(raw[:-9])
+    assert not uniform_series(raw.replace("Parcel 0200", "Parcel 0201"))
+    abnormal = raw.replace("0040 | Quantity 100", "0040 | Quantity 999")
+    assert not uniform_series(abnormal)
+    history = tool_turn(1, abnormal)[:-1]
+    guarded = select_context(history, MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert "Quantity 999" in guarded.model_messages[2].content
+    assert guarded.model_messages == select_context(history, MIN_CONTEXT_BUDGET).model_messages
+
+
+def test_variable_records_shrink_once_as_history_but_remain_searchable():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    raw = "".join(f"Parcel {i:04} | Quantity {i*17} | in shipment\n" for i in range(380))
+    messages = tool_turn(1, raw)
+    first = select_context(messages[:-1], MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert first.tool_result_caps == {"tc1-0": 4000}
+    follow = messages + [HumanMessage(content="Find Parcel 0200")]
+    second = select_context(follow, MIN_CONTEXT_BUDGET, previous_caps=first.tool_result_caps)
+    assert first.tool_result_caps == {"tc1-0": 4000}
+    assert second.tool_result_caps == {"tc1-0": OLD_TOOL_OUTPUT_MAX_LENGTH}
+    extra = recall_for_turn(second.kept, second.tool_result_caps, {"lookup"})
+    assert "Quantity 3400" in extra[1].content
+    later = select_context(follow + extra, 32000, previous_caps=second.tool_result_caps)
+    assert later.model_messages[:len(follow)] == second.model_messages
+    assert later.kept[2].content == raw
