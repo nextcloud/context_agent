@@ -26,11 +26,14 @@ HIGHLIGHTS = {
 	'send_message_to_conversation': ['message'],
 	'reply_to_message': ['message'],
 	'add_reaction': ['reaction'],
+	'create_poll': ['question', 'options'],
+	'share_file_to_conversation': ['caption'],
 	'create_page': ['title'],
 	'rename_page': ['title'],
 	'create_scheduled_task': ['title', 'prompt'],
 	'update_scheduled_task': ['title', 'prompt'],
 	'create_work_package': ['title', 'description'],
+	'schedule_event': ['title', 'start_date', 'start_time', 'recurrence_rule', 'attendees'],
 	'update_circle': ['name'],
 }
 
