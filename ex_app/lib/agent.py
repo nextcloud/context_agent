@@ -354,7 +354,7 @@ At the end of each message to the user, if you have carried out a task or answer
 		if recall_user and selection.tool_result_caps and not state.get("tools_withheld"):
 			# Include exact matches when receiving a new large result as well as on follow-ups.
 			# Never evict history just to fit additional evidence.
-			extra = recall_for_turn(selection.kept, selection.tool_result_caps, sources)
+			extra = recall_for_turn(selection.kept, selection.tool_result_caps, sources, model_messages)
 			if extra and sum(map(message_size, model_messages + extra)) <= conversation_budget(context_budget, reserved):
 				model_messages = model_messages + extra
 				update["messages"].extend(extra)

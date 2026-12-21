@@ -872,7 +872,8 @@ def test_react_replays_capped_result_after_conversation_reload(monkeypatch):
     assert len(scheduled) == 5
     assert "DE73" in json.loads(scheduled[-1]["tool_message"])[0]["content"]
     assert [json.loads(row) for row in scheduled[-1]["history"]][:4] == history[:4]
-    ask("Thanks", branch)
+    # The previous excerpt is still visible after reloading the conversation.
+    ask("Please quote Record 42 again.", branch)
     assert not scheduled[-1]["tool_message"]
     assert scheduled[-1]["history"][:len(scheduled[-2]["history"])] == scheduled[-2]["history"]
     assert "DE73" in json.loads(scheduled[-1]["history"][-2])["content"]
@@ -956,7 +957,9 @@ def test_recall_bounds_excerpts_in_long_lines_and_limits_automatic_work():
     assert result["offset"] == raw.index("Ticket 1598")
     assert "Ticket 1598" in result["excerpt"]
     assert len(result["excerpt"]) <= MAX_EXCERPT
-    assert len(recall_references(state, {"lookup"}, ", ".join(f"Ticket {i}" for i in range(10)))) == 5
+    # Adjacent IDs share the first excerpt. Spaced IDs still exercise the four-call limit.
+    assert len(recall_references(state, {"lookup"}, ", ".join(f"Ticket {i}" for i in range(10)))) == 2
+    assert len(recall_references(state, {"lookup"}, ", ".join(f"Ticket {i * 100}" for i in range(10)))) == 5
 
 
 def test_record_preview_is_opt_in_and_preserves_the_raw_result():
@@ -1058,3 +1061,61 @@ def test_variable_records_shrink_once_as_history_but_remain_searchable():
     later = select_context(follow + extra, 32000, previous_caps=second.tool_result_caps)
     assert later.model_messages[:len(follow)] == second.model_messages
     assert later.kept[2].content == raw
+
+
+def test_recall_skips_visible_rows_and_rechecks_after_a_preview_shrinks():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    report = "name: delivery-report-268\n" + "".join(f"Item {i:03} | code {i:08X} | approved\n" for i in range(1, 241))
+    turn = tool_turn(1, report)
+    turn[0].content = "Read delivery-report-268. Quote Item 001 and Item 240."
+    first = select_context(turn[:-1], MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert first.tool_result_caps and "Item 060" in first.model_messages[2].content
+    assert not recall_for_turn(first.kept, first.tool_result_caps, {"lookup"}, first.model_messages)
+
+    follow = turn + [HumanMessage(content="Quote Item 001, Item 060 and Item 240.")]
+    second = select_context(follow, MIN_CONTEXT_BUDGET, previous_caps=first.tool_result_caps)
+    assert "Item 060" not in second.model_messages[2].content
+    extra = recall_for_turn(second.kept, second.tool_result_caps, {"lookup"}, second.model_messages)
+    assert len(extra) == 2
+    assert "Item 060" in extra[1].content
+
+
+def test_recall_distinguishes_compound_names_from_record_ids():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    turn = tool_turn(1, "name: delivery-report-268\nINC-123: approved\n")
+    caps = {turn[2].id: 10}
+    assert not recall_for_turn(turn + [HumanMessage(content="Read delivery-report-268")], caps, {"lookup"})
+    question = "Read delivery-report-268 and check INC-123"
+    result = recall_for_turn(turn + [HumanMessage(content=question)], caps, {"lookup"})
+    assert len(result) == 2 and "INC-123" in result[1].content
+
+
+def test_recall_deduplicates_a_row_only_while_the_full_excerpt_is_visible():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    turn = tool_turn(1, "Order 42 | Ticket 19 | approved\n")
+    caps = {turn[2].id: 10}
+    question = HumanMessage(content="Order 42 and Ticket 19")
+    messages = turn + [question]
+    partial = turn[2].model_copy(update={"content": "Order 42 | …"})
+    extra = recall_for_turn(messages, caps, {"lookup"}, [partial])
+    assert len(extra) == 2 and "approved" in extra[1].content
+    follow = messages + extra + [AIMessage(content="ok"), question]
+    assert not recall_for_turn(follow, caps, {"lookup"}, [partial, *extra])
+    assert len(recall_for_turn(follow, caps, {"lookup"}, [partial])) == 2
+    cut = extra[1].model_copy(update={"content": extra[1].content[:20] + "…"})
+    assert len(recall_for_turn(follow, caps, {"lookup"}, [partial, cut])) == 2
+    assert len(recall_for_turn(messages, caps, {"lookup"}, [turn[2].model_copy(update={"name": "other"})])) == 2
+
+
+def test_recall_skips_visible_keyword_hits():
+    from ex_app.lib.result_recall import recall_for_turn
+
+    raw = "".join(f"Order {i:04} | approved\n" for i in range(500)).replace("0001 | approved", "0001 | rejected")
+    turn = tool_turn(1, raw)[:-1]
+    turn[0].content = "Which was rejected?"
+    view = select_context(turn, MIN_CONTEXT_BUDGET, recall_sources={"lookup"})
+    assert view.tool_result_caps and "rejected" in view.model_messages[2].content
+    assert not recall_for_turn(view.kept, view.tool_result_caps, {"lookup"}, view.model_messages)

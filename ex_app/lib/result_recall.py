@@ -118,7 +118,9 @@ def _unique_keyword(state, sources, question):
 	texts = [m.content for m in state['messages'] if m.id in caps and m.name in sources and isinstance(m.content, str)]
 	if sum(map(len, texts)) > 256_000 or not all(map(numbered_rows, texts)):
 		return None
-	words = dict.fromkeys(m.group().casefold() for m in islice(re.finditer(r'\b[^\W\d_]{5,64}\b', question), 8))
+	# A word inside a hyphenated name is not a standalone search term.
+	tokens = re.finditer(r'(?<![\w-])[^\W\d_]{5,64}(?![\w-])', question)
+	words = dict.fromkeys(m.group().casefold() for m in islice(tokens, 8))
 	match = None
 	for word in words:
 		row = recall_result(state, sources, word, unique=True)
@@ -130,12 +132,32 @@ def _unique_keyword(state, sources, question):
 	return match
 
 
-def recall_references(state, sources: set[str], question: str) -> list:
+def _already_visible(result, visible):
+	"""Only the current model view counts. A previous excerpt may have been dropped."""
+	for message in visible:
+		if message.type != 'tool' or not isinstance(message.content, str) or message.status == 'error':
+			continue
+		if message.name == result['source'] and result['excerpt'] in message.content:
+			return True
+		if message.name == RECALL_NAME:
+			try:
+				prior = json.loads(message.content)
+			except (ValueError, RecursionError):
+				continue  # Truncated tool response
+			if (isinstance(prior, dict) and prior.get('source') == result['source']
+			        and prior.get('excerpt') == result['excerpt']):
+				return True
+	return False
+
+
+def recall_references(state, sources: set[str], question: str, visible=()) -> list:
 	"""Append a local tool exchange for explicit, unique IDs. Never replay the source action."""
 	if not state.get('tool_result_caps'):
 		return []
 	calls, results = [], []
-	queries = {m.group().casefold(): m.group() for m in islice(_REFERENCE.finditer(question), 4)}
+	# Don't interpret the suffix of a compound name like delivery-report-268 as an ID.
+	refs = (m for m in _REFERENCE.finditer(question) if not m.start() or question[m.start() - 1] != '-')
+	queries = {m.group().casefold(): m.group() for m in islice(refs, 4)}
 	hits = []
 	for query in queries.values():
 		result = recall_result(state, sources, query, unique=True)
@@ -145,7 +167,12 @@ def recall_references(state, sources: set[str], question: str) -> list:
 		match = _unique_keyword(state, sources, question)
 		if match:
 			hits.append(match)
+	seen = set()
 	for query, result in hits:
+		key = result['source'], result['excerpt']
+		if key in seen or _already_visible(result, visible):
+			continue
+		seen.add(key)
 		call_id = f'recall_{uuid4().hex}'
 		calls.append({'name': RECALL_NAME, 'id': call_id, 'args': {'query': query}})
 		results.append(ToolMessage(
@@ -156,7 +183,7 @@ def recall_references(state, sources: set[str], question: str) -> list:
 	return [AIMessage(content='', tool_calls=calls, additional_kwargs={'local_recall': True}), *results]
 
 
-def recall_for_turn(messages, caps, sources):
+def recall_for_turn(messages, caps, sources, visible=()):
 	"""Only a new user question or a newly capped batch can trigger automatic recall."""
 	question = next((m for m in reversed(messages) if m.type == 'human'), None)
 	if question is None or not isinstance(question.content, str):
@@ -173,4 +200,4 @@ def recall_for_turn(messages, caps, sources):
 		messages = list(reversed(batch))
 	elif messages[-1].type != 'human':
 		return []
-	return recall_references({'messages': messages, 'tool_result_caps': caps}, sources, question.content)
+	return recall_references({'messages': messages, 'tool_result_caps': caps}, sources, question.content, visible)
