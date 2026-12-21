@@ -43,6 +43,8 @@ SEARCH_MIN_TEXT_LENGTH = 2
 SEARCH_NO_OTHER_WAY = 'The other tools cannot read it either, so tell the user.'
 # Added to the "too large" errors, so the model knows what to do next
 SEARCH_INSTEAD = 'Find lines in it with find_text_in_file instead.'
+# For a file read by its link: the error is followed by the node info, which has the path
+SEARCH_BY_ID_INSTEAD = 'Find lines in it with find_text_in_file, by the path in the node info below'
 
 # Match only against the path of the URL. The path must end with the file ID. Thus a
 # `/f/<digits>` part in the middle of a path or in the query string is not a file link.
@@ -298,13 +300,13 @@ async def get_file_contents(nc: AsyncNextcloudApp, fsnode: FsNode) -> str:
 		if size > MAX_FILE_SIZE:
 			raise RuntimeError(
 				f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, '
-				f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+				f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_BY_ID_INSTEAD}'
 			)
 		return text
 	if fsnode.info.content_length > MAX_FILE_SIZE:
 		raise RuntimeError(
 			f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, '
-			f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+			f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_BY_ID_INSTEAD}'
 		)
 	if not any(t in fsnode.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS):
 		raise RuntimeError(f'File id {fsnode.info.fileid} is of content type {fsnode.info.mimetype} so cannot be displayed as text')

@@ -208,9 +208,26 @@ def test_file_link_refuses_a_too_long_text():
 		asyncio.run(files_lib.get_file_contents(nc, _node(DOCX, 1000)))
 	except RuntimeError as e:
 		assert 'too large' in str(e), e
-		assert str(e).endswith(files_lib.SEARCH_INSTEAD), e
+		assert str(e).endswith(files_lib.SEARCH_BY_ID_INSTEAD), e
 	else:
 		raise AssertionError('the text was returned')
+
+
+def test_file_link_error_points_to_the_node_info_after_it():
+	nc = _FakeAsyncNc(parsed='x' * (files_lib.MAX_FILE_SIZE + 1))
+	node = _node(DOCX, 1000)
+
+	async def get_file_node(nc, file_id):
+		return node
+
+	originals = files_lib.get_file_node, files_lib.format_fs_node
+	files_lib.get_file_node, files_lib.format_fs_node = get_file_node, lambda fsnode: {'path': 'Documents/long.docx'}
+	try:
+		result = asyncio.run(files_lib.get_file_content_from_int_link(nc, 'https://cloud.example.com/f/7'))
+	finally:
+		files_lib.get_file_node, files_lib.format_fs_node = originals
+	expected = f"{files_lib.SEARCH_BY_ID_INSTEAD}.\nMore info about the node:{{'path': 'Documents/long.docx'}}"
+	assert expected in result, result
 
 
 def test_only_types_the_assistant_parses_are_sent_to_it():
