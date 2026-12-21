@@ -62,6 +62,9 @@ class AgentState(TypedDict):
 	messages: Annotated[Sequence[BaseMessage], add_messages]
 	# Summary of the earlier turns that no longer fit into the context window, see context_window.py
 	summary: NotRequired[str]
+	# Display limits previously applied to tool results, keyed by message id
+	tool_result_caps: NotRequired[dict[str, int]]
+	result_owner: NotRequired[str]
 	# The model's next turn gets no tools, see STOP_REPEATED_CALLS_NODE
 	tools_withheld: NotRequired[bool]
 
