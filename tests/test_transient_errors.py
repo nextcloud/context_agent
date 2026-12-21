@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("APP_PERSISTENT_STORAGE", tempfile.mkdtemp())
 
 from nc_py_api import NextcloudException  # noqa: E402
-from niquests import ConnectionError  # noqa: E402
+from niquests import ConnectionError, ConnectTimeout  # noqa: E402
 
 from ex_app.lib import main, nc_model, transient  # noqa: E402
 from ex_app.lib.errors import UserFacingError  # noqa: E402
@@ -160,6 +160,20 @@ def test_retry_transient_can_leave_timeouts_alone():
 	assert len(attempts) == 1
 
 
+def test_retry_transient_repeats_connect_timeouts_also_without_timeouts():
+	attempts = []
+
+	async def call():
+		attempts.append(1)
+		if len(attempts) < 2:
+			# the request was never sent, so repeating it cannot schedule a duplicate
+			raise ConnectTimeout("connect timed out")
+		return "ok"
+
+	assert run(transient.retry_transient(call, "test", retry_timeouts=False)) == "ok"
+	assert len(attempts) == 2
+
+
 def handle_task(nc, react):
 	original = main.react
 	main.react = react
@@ -257,6 +271,25 @@ def test_scheduling_is_not_repeated_after_a_timeout():
 		nc_model.log = original
 
 	assert len(nc.posted("/ocs/v1.php/taskprocessing/schedule")) == 1
+
+
+def test_scheduling_is_repeated_after_a_connect_timeout():
+	schedule_url = "/ocs/v1.php/taskprocessing/schedule"
+	nc = FakeNextcloud({schedule_url: [ConnectTimeout("connect timed out"), {"task": {"id": 1, "status": "STATUS_SCHEDULED"}}]})
+	model = ChatWithNextcloud.model_construct(nc=nc)
+	original = nc_model.log
+
+	async def quiet_log(nc, level, content):
+		pass
+
+	nc_model.log = quiet_log
+	try:
+		task = run(model._schedule_task({"input": "hello"}))
+	finally:
+		nc_model.log = original
+
+	assert task.id == 1
+	assert len(nc.posted(schedule_url)) == 2
 
 
 def test_polling_gives_up_at_the_deadline_when_polls_time_out():

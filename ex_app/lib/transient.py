@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 from nc_py_api import NextcloudException
-from niquests import ConnectionError, Timeout
+from niquests import ConnectionError, ReadTimeout, Timeout
 
 from ex_app.lib.logger import logger
 
@@ -27,9 +27,13 @@ T = TypeVar('T')
 
 
 def is_timeout(e: BaseException) -> bool:
+	"""Whether the request may have reached Nextcloud before it timed out.
+
+	A connect timeout is no such case: the request was never sent.
+	"""
 	if isinstance(e, NextcloudException):
 		return e.status_code == TIMEOUT_STATUS_CODE
-	return isinstance(e, Timeout)
+	return isinstance(e, ReadTimeout)
 
 
 def is_transient(e: BaseException) -> bool:
