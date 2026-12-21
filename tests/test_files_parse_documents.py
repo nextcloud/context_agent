@@ -121,12 +121,14 @@ def test_get_file_content_refuses_a_too_large_text_file():
 	nc = _FakeAsyncNc(raw_body='x' * (files_lib.MAX_FILE_SIZE + 1))
 	result = _get_file_content(nc, '/huge.txt')
 	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+	assert result.endswith(files_lib.SEARCH_INSTEAD), result
 
 
 def test_get_file_content_refuses_a_too_large_file_without_downloading_it():
 	nc = _FakeAsyncNc(content_length=str(files_lib.MAX_FILE_SIZE + 1))
 	result = _get_file_content(nc, '/huge.log')
 	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+	assert result.endswith(files_lib.SEARCH_INSTEAD), result
 	assert f'the limit is {files_lib.MAX_FILE_SIZE} bytes' in result, result
 	assert ('DAV', 'body') not in nc.calls, nc.calls
 	assert nc.response.closed
@@ -136,6 +138,7 @@ def test_get_file_content_stops_reading_a_too_large_file_without_a_content_lengt
 	nc = _FakeAsyncNc(raw_body='x' * (files_lib.MAX_FILE_SIZE * 10), content_length='')
 	result = _get_file_content(nc, '/huge.txt')
 	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+	assert result.endswith(files_lib.SEARCH_INSTEAD), result
 	assert nc.bytes_read < files_lib.MAX_FILE_SIZE * 2, nc.bytes_read
 	assert nc.response.closed
 
@@ -149,6 +152,7 @@ def test_get_file_content_refuses_a_too_long_text_of_a_pdf():
 	nc = _FakeAsyncNc(content_type=PDF, parsed='x' * (files_lib.MAX_FILE_SIZE + 1))
 	result = _get_file_content(nc, '/Documents/long.pdf')
 	assert result.startswith('Failed to read the file:') and 'too large' in result, result
+	assert result.endswith(files_lib.SEARCH_INSTEAD), result
 
 
 def test_get_file_content_returns_a_text_at_the_limit():
@@ -204,6 +208,7 @@ def test_file_link_refuses_a_too_long_text():
 		asyncio.run(files_lib.get_file_contents(nc, _node(DOCX, 1000)))
 	except RuntimeError as e:
 		assert 'too large' in str(e), e
+		assert str(e).endswith(files_lib.SEARCH_INSTEAD), e
 	else:
 		raise AssertionError('the text was returned')
 

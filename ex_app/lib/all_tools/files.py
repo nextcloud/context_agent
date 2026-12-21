@@ -21,6 +21,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 )
 from ex_app.lib.all_tools.lib.files import (
 	MAX_FILE_SIZE,
+	SEARCH_INSTEAD,
 	count_file_tree,
 	find_text_in_file as find_text_in_file_at_path,
 	format_fs_node,
@@ -138,13 +139,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 			if not parseable:
 				length = response.headers.get('Content-Length', '')
 				if length.isdigit() and int(length) > MAX_FILE_SIZE:
-					return f'Failed to read the file: it is too large to download at {length} bytes, the limit is {MAX_FILE_SIZE} bytes'
+					return (
+						f'Failed to read the file: it is too large to download at {length} bytes, '
+						f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+					)
 				# Without a Content-Length the size is only known while reading
 				content = b''
 				async for chunk in await response.iter_content(chunk_size=8192):
 					content += chunk
 					if len(content) > MAX_FILE_SIZE:
-						return f'Failed to read the file: it is too large to download, the limit is {MAX_FILE_SIZE} bytes'
+						return (
+							f'Failed to read the file: it is too large to download, '
+							f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+						)
 				# Nextcloud sends text files with charset=UTF-8, other files have none
 				text = content.decode(response.encoding or 'utf-8', errors='replace')
 		finally:
@@ -157,7 +164,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 				return f'Failed to read the file: {e}'
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
-			return f'Failed to read the file: its text is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes'
+			return (
+				f'Failed to read the file: its text is too large to return at {size} bytes, '
+				f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+			)
 		return text
 
 	@tool

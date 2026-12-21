@@ -34,11 +34,15 @@ PARSE_FILE_URL = '/ocs/v2.php/apps/assistant/api/v1/parse-file'
 # Text search in a file: only the matching lines are returned, so the file can be much larger
 SEARCH_MAX_FILE_SIZE = 20_000_000
 SEARCH_MAX_MATCHES = 50
+# Matches stop being added once the output passes this many characters
+SEARCH_MAX_OUTPUT_LENGTH = 25_000
 SEARCH_MAX_LINE_LENGTH = 300
 SEARCH_FILE_TIMEOUT = 60
 SEARCH_MIN_TEXT_LENGTH = 2
 # Without it the model tries every other tool that might read the file
 SEARCH_NO_OTHER_WAY = 'The other tools cannot read it either, so tell the user.'
+# Added to the "too large" errors, so the model knows what to do next
+SEARCH_INSTEAD = 'Find lines in it with find_text_in_file instead.'
 
 # Match only against the path of the URL. The path must end with the file ID. Thus a
 # `/f/<digits>` part in the middle of a path or in the query string is not a file link.
@@ -292,10 +296,10 @@ async def get_file_contents(nc: AsyncNextcloudApp, fsnode: FsNode) -> str:
 		# The limit is for the text, a PDF is often much larger than its text
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
-			raise RuntimeError(f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes')
+			raise RuntimeError(f'The text of file id {fsnode.info.fileid} is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}')
 		return text
 	if fsnode.info.content_length > MAX_FILE_SIZE:
-		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, the limit is {MAX_FILE_SIZE} bytes')
+		raise RuntimeError(f'File id {fsnode.info.fileid} is too large to download at {fsnode.info.content_length} bytes, the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}')
 	if not any(t in fsnode.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS):
 		raise RuntimeError(f'File id {fsnode.info.fileid} is of content type {fsnode.info.mimetype} so cannot be displayed as text')
 	files_handle = AsyncFilesAPI(nc._session)
@@ -417,27 +421,38 @@ def _lines(text: str) -> Iterator[str]:
 		start = end + 1
 
 
-def _matching_lines(text: str, needle: str, context_lines: int) -> tuple[list[str], int]:
-	"""The output lines for the first SEARCH_MAX_MATCHES matches in a text, and how many matches there are."""
+def _matching_lines(text: str, needle: str, context_lines: int) -> tuple[list[str], int, int]:
+	"""The output lines for the first matches in a text, how many matches there are and how many are shown.
+
+	Matches are shown up to SEARCH_MAX_MATCHES, and until the output passes SEARCH_MAX_OUTPUT_LENGTH characters.
+	"""
 	output = []
+	length = 0
 	count = 0
+	shown = 0
 	before = deque(maxlen=context_lines)
 	after = 0
 	for number, line in enumerate(_lines(text), 1):
 		position = line.casefold().find(needle)
 		if position != -1:
 			count += 1
-		if position != -1 and count <= SEARCH_MAX_MATCHES:
-			output += [f'{n}- {_shorten_line(previous, 0)}' for n, previous in before]
+		full = shown == SEARCH_MAX_MATCHES or length > SEARCH_MAX_OUTPUT_LENGTH
+		if position != -1 and not full:
+			shown += 1
+			added = [f'{n}- {_shorten_line(previous, 0)}' for n, previous in before]
+			added.append(f'{number}: {_shorten_line(line, position)}')
 			before.clear()
-			output.append(f'{number}: {_shorten_line(line, position)}')
 			after = context_lines
 		elif after:
-			output.append(f"{number}{':' if position != -1 else '-'} {_shorten_line(line, max(position, 0))}")
+			added = [f"{number}{':' if position != -1 else '-'} {_shorten_line(line, max(position, 0))}"]
 			after -= 1
-		elif count < SEARCH_MAX_MATCHES:
-			before.append((number, line))
-	return output, count
+		else:
+			if not full:
+				before.append((number, line))
+			continue
+		output += added
+		length += sum(len(entry) + 1 for entry in added)
+	return output, count, shown
 
 
 async def find_text_in_file(nc: AsyncNextcloudApp, file_path: str, text: str, context_lines: int = 1) -> str:
@@ -466,10 +481,10 @@ async def find_text_in_file(nc: AsyncNextcloudApp, file_path: str, text: str, co
 	except (RuntimeError, NextcloudException) as e:
 		return f'Cannot search {file_path}: {e}'
 
-	lines, count = _matching_lines(file_text, needle, context_lines)
+	lines, count, shown = _matching_lines(file_text, needle, context_lines)
 	if not count:
 		return f'No matches in {file_path}.'
 	output = [f'{count} matching lines in {file_path}:', *lines]
-	if count > SEARCH_MAX_MATCHES:
-		output.append(f'(only the first {SEARCH_MAX_MATCHES} are shown, search for a more specific text)')
+	if shown < count:
+		output.append(f'(only the first {shown} are shown, search for a more specific text)')
 	return '\n'.join(output)
