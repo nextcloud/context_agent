@@ -47,7 +47,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 )
 from ex_app.lib.all_tools.openapi import APP_STATUS_SETTING_ID, register_settings_form, use_settings_form
 from ex_app.lib.context_window import CONTEXT_BUDGET_SETTING_ID, DEFAULT_CONTEXT_BUDGET
-from ex_app.lib.tools import get_categories
+from ex_app.lib.tools import DEFAULT_TOOL_LOADING_ON_DEMAND, TOOL_LOADING_SETTING_ID, get_categories
 
 PROVIDERS = [provider, multimodal_provider]
 PROVIDER_IDS = [p.id for p in PROVIDERS]
@@ -159,6 +159,17 @@ SETTINGS = SettingsForm(
             type=SettingsFieldType.MULTI_CHECKBOX,
             default=dict.fromkeys(categories, True),
             options={v: k for k, v in categories.items()},
+        ),
+        SettingsField(
+            id=TOOL_LOADING_SETTING_ID,
+            title=_("Load tools on demand"),
+            description=_(
+                "The descriptions of all tools are sent to the language model with every request and take up"
+                " most of the context. When this is checked, Context Agent starts with a few basic tools and"
+                " loads the tools of an app or MCP server only when a conversation needs them."
+            ),
+            type=SettingsFieldType.CHECKBOX,
+            default=DEFAULT_TOOL_LOADING_ON_DEMAND,
         ),
         SettingsField(
             id=IMPULSE_THRESHOLD_SETTING_ID,
