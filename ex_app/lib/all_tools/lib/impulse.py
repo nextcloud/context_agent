@@ -172,7 +172,7 @@ LABEL_FIELDS = frozenset({
 	'table', 'column', 'row',
 	'collective', 'page', 'parent_page', 'target_page',
 	'form', 'bookmark', 'folder', 'target_folders', 'recipe',
-	'file', 'shared_with', 'public_link', 'team', 'member',
+	'file', 'tag', 'shared_with', 'public_link', 'team', 'member',
 	'sender', 'recipients', 'scheduled_task', 'project', 'assignee',
 	'conversation', 'author', 'message', 'poll', 'options',
 	'ticket', 'ticket_number',

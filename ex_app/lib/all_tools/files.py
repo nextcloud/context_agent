@@ -12,6 +12,7 @@ from ex_app.lib.all_tools.lib.audience import file_path_radius
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
+	confirmation_display,
 	destructive,
 	destructive_if,
 	impulse,
@@ -30,6 +31,13 @@ from ex_app.lib.all_tools.lib.files import (
 	parse_file_text,
 	trash_enabled,
 )
+from ex_app.lib.all_tools.lib.systemtags import (
+	assign_file_tag,
+	create_tag,
+	get_file_tags,
+	list_tags,
+	unassign_file_tag,
+)
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 
@@ -43,6 +51,38 @@ def _validate_path(path: str) -> str:
 	return path
 
 
+def _normalize_file_paths(file_paths: str | list[str]) -> list[str]:
+	"""Accept one path or a list of them and reject traversal."""
+	paths = [file_paths] if isinstance(file_paths, str) else list(file_paths or [])
+	if not paths:
+		raise ValueError("No file paths given")
+	for path in paths:
+		if not isinstance(path, str) or not path:
+			raise ValueError(f"Invalid file path: {path!r}")
+		_validate_path(path)
+	return paths
+
+
+def _normalize_tag_names(tags: str | list[str]) -> list[str]:
+	"""Accept one tag name or a list of them, trimming, deduplicating and rejecting empty ones."""
+	names = [tags] if isinstance(tags, str) else list(tags or [])
+	result = []
+	seen = set()
+	for name in names:
+		if not isinstance(name, str):
+			raise ValueError(f"Invalid tag name: {name!r}")
+		name = name.strip()
+		if not name:
+			raise ValueError("Tag names cannot be empty")
+		key = name.casefold()
+		if key not in seen:
+			seen.add(key)
+			result.append(name)
+	if not result:
+		raise ValueError("No tag names given")
+	return result
+
+
 def _dav_file_url(nc: AsyncNextcloudApp, user_id: str, path: str) -> str:
 	"""The user's DAV URL of a path, escaped: `#`, `?` and `%` stay in the name, and it is ASCII for headers."""
 	return f"{nc.app_cfg.endpoint}/remote.php/dav/files/{quote(user_id, safe='')}/{quote(path.lstrip('/'))}"
@@ -53,6 +93,38 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def path_radius(path):
 		"""Who the file or folder at this path is already shared with, directly or through a parent."""
 		return await file_path_radius(nc, path)
+
+	async def tags_radius(file_paths=None):
+		"""Tags on these files are visible to whoever can already reach them."""
+		return await file_path_radius(nc, *_normalize_file_paths(file_paths))
+
+	def tags_count(file_paths=None):
+		"""How many files this call changes, each file counted once."""
+		return len(set(_normalize_file_paths(file_paths)))
+
+	def tags_label(file_paths=None, tags=None):
+		return {
+			'file': _normalize_file_paths(file_paths),
+			'tag': _normalize_tag_names(tags),
+		}
+
+	async def resolve_file_ids(paths):
+		return [await resolve_file_id_by_path(nc, path) for path in paths]
+
+	async def resolve_tags(tag_names, create_missing):
+		tags = await list_tags(nc)
+		by_name = {tag['name'].casefold(): tag for tag in tags}
+		resolved = []
+		for name in tag_names:
+			tag = by_name.get(name.casefold())
+			if tag is None:
+				if not create_missing:
+					raise ValueError(f"Tag not found: {name}")
+				tag_id = await create_tag(nc, name)
+				tag = {'id': tag_id, 'name': name}
+				by_name[name.casefold()] = tag
+			resolved.append(tag)
+		return resolved
 
 	async def transfer_radius(source_path=None, destination_path=None):
 		"""A copy or move reaches whoever can see either end of it."""
@@ -442,6 +514,58 @@ async def get_tools(nc: AsyncNextcloudApp):
 		response.raise_for_status()
 		return {"status": "success", "deleted": path}
 
+	@tool
+	@impulse(tags_radius)
+	@destructive
+	@reversibility(Reversibility.REVERSIBLE)
+	@item_count(tags_count)
+	@confirmation_display(labels=tags_label)
+	async def add_tags(file_paths: list[str], tags: list[str]):
+		"""
+		Add tags (system tags) to one or more files or folders.
+		Existing tags are matched by name regardless of capitalization. A tag that
+		does not exist yet is created as a public tag the user can assign, when
+		tag creation is allowed.
+		:param file_paths: list of paths of files/folders relative to the user's files root
+		:param tags: list of tag names to add
+		:return: success confirmation with the paths and tags
+		"""
+		paths = _normalize_file_paths(file_paths)
+		tag_names = _normalize_tag_names(tags)
+		file_ids = await resolve_file_ids(paths)
+		resolved_tags = await resolve_tags(tag_names, create_missing=True)
+		for file_id in file_ids:
+			assigned = {tag['id'] for tag in await get_file_tags(nc, file_id)}
+			for tag in resolved_tags:
+				if tag['id'] not in assigned:
+					await assign_file_tag(nc, file_id, tag['id'])
+		return {"status": "success", "paths": paths, "tags": [tag['name'] for tag in resolved_tags]}
+
+	@tool
+	@impulse(tags_radius)
+	@destructive
+	@reversibility(Reversibility.REVERSIBLE)
+	@item_count(tags_count)
+	@confirmation_display(labels=tags_label)
+	async def remove_tags(file_paths: list[str], tags: list[str]):
+		"""
+		Remove tags (system tags) from one or more files or folders.
+		Tags the files do not have are left alone.
+		:param file_paths: list of paths of files/folders relative to the user's files root
+		:param tags: list of tag names to remove
+		:return: success confirmation with the paths and tags
+		"""
+		paths = _normalize_file_paths(file_paths)
+		tag_names = _normalize_tag_names(tags)
+		file_ids = await resolve_file_ids(paths)
+		resolved_tags = await resolve_tags(tag_names, create_missing=False)
+		for file_id in file_ids:
+			assigned = {tag['id'] for tag in await get_file_tags(nc, file_id)}
+			for tag in resolved_tags:
+				if tag['id'] in assigned:
+					await unassign_file_tag(nc, file_id, tag['id'])
+		return {"status": "success", "paths": paths, "tags": [tag['name'] for tag in resolved_tags]}
+
 	return [
 		get_file_content,
 		get_file_content_by_file_link,
@@ -455,7 +579,9 @@ async def get_tools(nc: AsyncNextcloudApp):
 		move_file,
 		copy_file,
 		convert_file,
-		delete_file
+		delete_file,
+		add_tags,
+		remove_tags
 	]
 
 def get_category_name():
