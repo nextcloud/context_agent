@@ -253,7 +253,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def load_memory(path: str):
 		"""
 		Load one particular memory from the memory store identified by full path.
-		Relative links in a memory start from the folder of that memory, e.g. "../general_notes.md" in "/work/career_plans.md" is "/general_notes.md".
+		The text of a memory may contain relative Markdown links. They start from the folder of that memory: "../general_notes.md" in "/work/career_plans.md" means the memory "/general_notes.md". Always pass the full path to this tool.
 		:param path: The full file path of the memory separated by and started with a forward slash (/), and the file name should end in either .md or .markdown
 		:return: The requested memory text
 		"""
@@ -290,9 +290,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		Good examples: "/work/career_plans.md", "/work/projects/alpha_project.md", "/personal/hobbies/reading_list.md", "/general_notes.md".
 		Use lowercase names with underscores. Folder names should be broad categories (e.g. "work", "personal", "health").
 		To link to another memory, use a Markdown link relative to the folder of the memory you are writing, so the user can open it.
-		Do not start the link with a slash, even though memory paths do.
-		Example: in "/work/career_plans.md", link to "/work/projects/alpha_project.md" as [Alpha project](projects/alpha_project.md)
-			and to "/general_notes.md" as [General notes](../general_notes.md).
+		Do not start the link with a slash, even though memory paths do. Only link to memories that exist or that you are storing as well.
+		Example: in "/work/career_plans.md", link to "/work/projects/alpha_project.md" as [Alpha project](projects/alpha_project.md) and to "/general_notes.md" as [General notes](../general_notes.md).
 		:param path: The full file path of the memory separated by and started with a forward slash (/), and the file name should end in either .md or .markdown
 		:param content: The text content to store in the memory file.
 		:return: Status of the operation.
