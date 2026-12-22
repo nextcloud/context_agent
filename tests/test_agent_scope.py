@@ -16,6 +16,7 @@ from langchain_core.tools import tool  # noqa: E402
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, get_impulse_hook, highlighted_arguments, impulse  # noqa: E402
 from ex_app.lib.all_tools.lib.scope import (  # noqa: E402
+	NEW_ITEM,
 	OutOfScopeError,
 	add_created_item,
 	ScopeCheckError,
@@ -25,6 +26,7 @@ from ex_app.lib.all_tools.lib.scope import (  # noqa: E402
 	forget_scope,
 	get_scope_items,
 	make_request_access_tool,
+	new_item_in,
 	scoped,
 	unscoped,
 )
@@ -55,6 +57,8 @@ class FakeNextcloud:
 			return {'agent': {'id': 99, 'isScopeSet': True}}
 		_, _, rest = url.partition('/api/v1/scope/')
 		agent_id, app, *item = rest.split('/', 2)
+		if (params or {}).get('newItem') == 'true':
+			item = [NEW_ITEM]
 		return {'inScope': (int(agent_id), app, item[0] if item else None) in self.allowed}
 
 
@@ -182,6 +186,29 @@ def test_answers_are_cached_until_forgotten():
 	assert after == 2
 
 
+@tool
+@new_item_in('deck')
+async def create_board(title: str):
+	"""Create a board."""
+
+
+def test_creating_is_checked_as_a_new_item_of_its_app():
+	nc = FakeNextcloud(user='quinn', allowed={(99, 'deck', NEW_ITEM)})
+	assert run(find_out_of_scope(nc, create_board, {'title': 'Sprint 13'}, 'deck')) == []
+	assert nc.requests[-1].endswith('/scope/99/deck')
+	assert nc.params == {'newItem': 'true'}
+
+	# answers are cached per user, so another user has nothing in scope
+	assert run(find_out_of_scope(FakeNextcloud(user='petra'), create_board, {'title': 'Sprint 13'}, 'deck')) == [('deck', NEW_ITEM)]
+
+
+def test_a_refused_creation_tells_the_model_to_ask_for_the_app():
+	message = str(OutOfScopeError([('deck', NEW_ITEM)]))
+	assert 'creating new items in app "deck"' in message
+	assert 'with the app and no item' in message
+	assert 'no item' not in str(OutOfScopeError([('deck', 'board:2')]))
+
+
 def test_file_paths_keep_their_slashes_in_the_url():
 	@tool
 	@scoped(lambda path: ('files', f'path:{path}'))
@@ -263,7 +290,7 @@ def test_request_access_turns_away_made_up_items_before_the_user_is_asked():
 		assert 'file:<file ID>' in str(e)
 	else:
 		raise AssertionError('a file named in a form the Assistant does not take must not reach the user')
-	for args in ({'app': 'calendar', 'item': 'Deck: Sprint 12'}, {'app': 'Deck'}, {'app': 'deck', 'item': 12}):
+	for args in ({'app': 'calendar', 'item': 'Deck: Sprint 12'}, {'app': 'Deck'}, {'app': 'deck', 'item': 12}, {'app': 'deck', 'item': NEW_ITEM}):
 		try:
 			run(get_scope_items(request_access, {**args, 'reason': 'r'}, None))
 		except ScopeCheckError as e:

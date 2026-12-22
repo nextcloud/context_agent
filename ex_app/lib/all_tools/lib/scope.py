@@ -4,7 +4,8 @@
 
 The Assistant app keeps the scope, this module asks it before a tool runs. A tool
 declares what it touches with :func:`scoped`, or that it touches nothing the
-scope limits with :func:`unscoped`. A tool with neither is checked by the app of
+scope limits with :func:`unscoped`. A tool that creates a container item declares
+the app with :func:`new_item_in`. A tool with neither is checked by the app of
 its module as a whole; a module nobody mapped counts as an app of its own name.
 """
 import asyncio
@@ -28,6 +29,10 @@ SCOPE_CACHE_TTL = 60
 AGENT_URL = '/ocs/v2.php/apps/assistant/api/v1/agent'
 SCOPE_URL = '/ocs/v2.php/apps/assistant/api/v1/scope'
 CREATED_ITEMS_URL = '/ocs/v2.php/apps/assistant/api/v1/agent/created-items'
+
+# The item of a call that creates one: the agent may when the app or any of its items is in scope.
+# Not in the form of an item ID, so request_access does not take it.
+NEW_ITEM = 'new'
 
 # The app each tool module belongs to, for tools that do not declare their items.
 # None: the module touches nothing the scope limits (the web, the agent's own memories).
@@ -109,9 +114,12 @@ class OutOfScopeError(Exception):
 	def __init__(self, items: list[tuple[str, str | None]]):
 		self.items = items
 		names = ', '.join(describe_item(app, item_id) for app, item_id in items)
+		request = "with the same app and item"
+		if any(item_id == NEW_ITEM for _, item_id in items):
+			request += " (to create something, with the app and no item)"
 		super().__init__(
 			f"Not in the scope the user gave you: {names}. Do not try to reach it with other tools."
-			" If the user asked for it, call request_access with the same app and item, so the user can allow it;"
+			f" If the user asked for it, call request_access {request}, so the user can allow it;"
 			" if request_access is not available, tell the user they can add it in the Assistant settings."
 		)
 
@@ -121,7 +129,11 @@ class ScopeCheckError(Exception):
 
 
 def describe_item(app: str, item_id: str | None) -> str:
-	return f'the whole app "{app}"' if item_id is None else f'{item_id} in app "{app}"'
+	if item_id is None:
+		return f'the whole app "{app}"'
+	if item_id == NEW_ITEM:
+		return f'creating new items in app "{app}"'
+	return f'{item_id} in app "{app}"'
 
 
 def scoped(hook):
@@ -156,6 +168,17 @@ def file_path_item(path: str | None) -> tuple[str, str]:
 
 def file_id_item(file_id) -> tuple[str, str]:
 	return 'files', f'file:{int(file_id)}'
+
+
+def new_item_in(app: str):
+	"""Declare that a tool creates a container item in the app, which it may when the app
+	or any of its items is in scope; the tool adds the new item with :func:`add_created_item`::
+
+		@tool
+		@new_item_in('deck')
+		async def create_board(title: str): ...
+	"""
+	return scoped(lambda: (app, NEW_ITEM))
 
 
 def unscoped(tool_func):
@@ -237,12 +260,16 @@ async def is_in_scope(nc: AsyncNextcloudApp, agent_id: int, app: str, item_id: s
 	if cached is not None and now - cached[0] < SCOPE_CACHE_TTL:
 		return cached[1]
 	url = f'{SCOPE_URL}/{agent_id}/{quote(app, safe="")}'
-	if item_id is not None:
+	params = {}
+	if item_id == NEW_ITEM:
+		params['newItem'] = 'true'
+	elif item_id is not None:
 		# the route takes slashes in item IDs ("path:/a/b") as they are
 		url += '/' + quote(item_id, safe='/:')
-	params = {'attachedFileIds': ','.join(str(file_id) for file_id in attached)} if attached else None
+	if attached:
+		params['attachedFileIds'] = ','.join(str(file_id) for file_id in attached)
 	try:
-		response = await nc.ocs('GET', url, params=params)
+		response = await nc.ocs('GET', url, params=params or None)
 	except Exception as e:  # noqa: BLE001 - an unanswered check keeps the call from running
 		raise ScopeCheckError(f'Could not check the scope of the user: {e}') from e
 	in_scope = bool(response.get('inScope', False))

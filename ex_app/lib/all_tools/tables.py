@@ -15,7 +15,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
@@ -147,7 +147,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(response.json())
 
 	@tool
-	@unscoped
+	@new_item_in('tables')
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)

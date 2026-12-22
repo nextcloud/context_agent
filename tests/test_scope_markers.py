@@ -42,7 +42,7 @@ from ex_app.lib.all_tools import (  # noqa: E402
 )
 from ex_app.lib.all_tools.lib.calendar_search import CalendarCollection  # noqa: E402
 from ex_app.lib.all_tools.lib.impulse import _tool_action  # noqa: E402
-from ex_app.lib.all_tools.lib.scope import _SCOPE_HOOK_ATTR, _UNSCOPED_ATTR, ScopeCheckError, get_scope_items  # noqa: E402
+from ex_app.lib.all_tools.lib.scope import NEW_ITEM, _SCOPE_HOOK_ATTR, _UNSCOPED_ATTR, ScopeCheckError, get_scope_items  # noqa: E402
 
 # Modules whose tools are checked item by item; the others are checked by their app
 SCOPED_MODULES = {
@@ -169,8 +169,8 @@ def test_deck_cards_are_checked_by_their_board():
 	nc = deck_fakes._FakeAsyncNc(deck_fakes._board())
 	assert _items(deck, nc, 'add_card', board_id=5, stack_id=1, title='x') == [('deck', 'board:5')]
 	assert _items(deck, nc, 'list_boards') == []
-	# a new board touches nothing the user has, it enters the scope once created
-	assert _items(deck, nc, 'create_board', title='x') == []
+	# a new board needs Deck or any of its boards in scope, it enters the scope once created
+	assert _items(deck, nc, 'create_board', title='x') == [('deck', NEW_ITEM)]
 
 
 def test_a_new_board_is_added_to_the_scope():
@@ -204,7 +204,7 @@ def test_talk_conversations_are_checked_by_their_token():
 		('spreed', 'conversation:abc123'), ('files', 'path:/A/x.md'),
 	]
 	assert _items(talk, nc, 'list_talk_conversations') == []
-	assert _items(talk, nc, 'create_public_conversation', conversation_name='New') == []
+	assert _items(talk, nc, 'create_public_conversation', conversation_name='New') == [('spreed', NEW_ITEM)]
 
 
 CALENDARS_PROPFIND = '''<?xml version="1.0"?>
@@ -309,7 +309,7 @@ def test_table_rows_and_columns_are_checked_by_their_table():
 	assert items('update_row', row_id=42, data='{}') == [('tables', 'table:2')]
 	assert items('delete_column', column_id=7) == [('tables', 'table:1')]
 	assert items('list_tables') == []
-	assert items('create_table', title='x') == []
+	assert items('create_table', title='x') == [('tables', NEW_ITEM)]
 
 
 def test_images_are_checked_the_way_the_tool_reads_them():

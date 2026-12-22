@@ -6,7 +6,7 @@ from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
-from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
 
 
 def _form_scope(form_id):
@@ -74,7 +74,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await get_form(form_id)
 
 	@tool
-	@unscoped
+	@new_item_in('forms')
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)

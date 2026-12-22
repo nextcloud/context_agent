@@ -18,7 +18,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 # Nextcloud Circles member types (same values as in circles.py)
@@ -206,7 +206,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('GET', '/ocs/v2.php/apps/collectives/api/v1.0/collectives'))
 
 	@tool
-	@unscoped
+	@new_item_in('collectives')
 	@impulse(new_collective_radius)
 	# Trashing it again undoes the collective itself.
 	@reversibility(Reversibility.IRREVERSIBLE)

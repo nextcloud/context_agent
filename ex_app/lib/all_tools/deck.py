@@ -24,7 +24,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import add_created_item, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.all_tools.lib.users import display_name
@@ -393,7 +393,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await list_live_boards('?details=true'))
 
 	@tool
-	@unscoped
+	@new_item_in('deck')
 	# A new board is shared with nobody yet.
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)

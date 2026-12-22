@@ -21,7 +21,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import add_created_item, file_path_item, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, file_path_item, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 
@@ -263,7 +263,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		} for conv in conversations])
 
 	@tool
-	@unscoped
+	@new_item_in('spreed')
 	@impulse(ImpulseRadius.EXTERNAL)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
