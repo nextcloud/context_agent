@@ -33,8 +33,8 @@ from starlette.testclient import TestClient  # noqa: E402
 from ex_app.lib import main, mcp_auth, mcp_server  # noqa: E402
 
 PUBLIC_URL = "https://cloud.example.com"
-BASE = PUBLIC_URL + "/index.php/apps/app_api/proxy/context_agent"
-METADATA_URL = BASE + "/.well-known/oauth-protected-resource/mcp"
+APPAPI_BASE = PUBLIC_URL + "/index.php/apps/app_api/proxy/context_agent"
+HARP_BASE = PUBLIC_URL + "/exapps/context_agent"
 INITIALIZE = {
 	"jsonrpc": "2.0", "id": 1, "method": "initialize",
 	"params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
@@ -116,8 +116,8 @@ def client():
 		main.APP.router.lifespan_context = original
 
 
-def appapi(user, secret=None):
-	"""The headers AppAPI and HaRP add; user is empty if they know of none."""
+def harp(user, secret=None):
+	"""The headers HaRP adds; user is empty if it knows of none."""
 	token = f"{user}:{secret or os.environ['APP_SECRET']}"
 	return {
 		"EX-APP-ID": os.environ["APP_ID"],
@@ -126,16 +126,33 @@ def appapi(user, secret=None):
 	}
 
 
+def appapi(user, secret=None):
+	"""The headers AppAPI's own proxy adds if the app is not deployed with HaRP."""
+	return {**harp(user, secret), "X-Origin-IP": "192.0.2.1"}
+
+
+def appapi_with_harp(user):
+	"""The headers AppAPI's own proxy adds if the app is deployed with HaRP."""
+	return {**appapi(user), "EX-APP-HOST": "127.0.0.1", "EX-APP-PORT": "9081"}
+
+
+# What each proxy adds, and where clients reach the app through it
+PROXIES = pytest.mark.parametrize("proxy, base", [
+	(appapi, APPAPI_BASE), (appapi_with_harp, APPAPI_BASE), (harp, HARP_BASE),
+])
+
+
 def post(client, message=INITIALIZE, path="/mcp", **headers):
 	headers = {k.replace("_", "-"): v for k, v in headers.items()}
 	return client.post(path, json=message, headers={"Accept": "application/json, text/event-stream", **headers})
 
 
-def assert_login_wanted(response, has_credentials):
+def assert_login_wanted(response, has_credentials, base=APPAPI_BASE):
 	assert response.status_code == 401
 	assert response.headers["cache-control"] == "no-store"
 	error = 'error="invalid_token", ' if has_credentials else ""
-	assert response.headers["www-authenticate"] == f'Bearer {error}resource_metadata="{METADATA_URL}"'
+	metadata_url = base + "/.well-known/oauth-protected-resource/mcp"
+	assert response.headers["www-authenticate"] == f'Bearer {error}resource_metadata="{metadata_url}"'
 
 
 @pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
@@ -193,20 +210,25 @@ def test_the_user_cannot_be_set_by_the_client(client, nextcloud):
 	assert_login_wanted(post(client, **{mcp_auth.USER_SCOPE_KEY: "alice"}, username="alice", **appapi("")), False)
 
 
-def test_metadata_points_to_nextcloud(client, nextcloud):
-	response = client.get(mcp_auth.METADATA_ROUTE, headers={"Host": "evil.example", **appapi("")})
+@PROXIES
+def test_metadata_points_to_nextcloud(client, nextcloud, proxy, base):
+	"""Clients refuse to log in unless "resource" is the address they were given."""
+	response = client.get(mcp_auth.METADATA_ROUTE, headers={"Host": "evil.example", **proxy("")})
 	assert response.status_code == 200
 	assert response.headers["cache-control"] == "no-store"
 	assert response.json() == {
-		"resource": BASE + "/mcp",
+		"resource": base + "/mcp",
 		"authorization_servers": [PUBLIC_URL],
 		"bearer_methods_supported": ["header"],
 		"resource_name": "Nextcloud",
 	}
 
 
-def test_the_host_header_does_not_change_the_login_address(client, nextcloud):
-	assert_login_wanted(post(client, Host="evil.example", **appapi("")), False)
+@PROXIES
+def test_the_login_address_only_depends_on_the_proxy(client, nextcloud, proxy, base):
+	assert_login_wanted(post(client, Host="evil.example", **proxy("")), False, base)
+	assert_login_wanted(post(client, Host="evil.example", Authorization="Bearer x", **proxy("")), True, base)
+	assert_login_wanted(post(client, Authorization="Bearer bob-token", **proxy("alice")), True, base)
 
 
 @pytest.mark.parametrize("absolute_url", ["/", "", "cloud.example.com/", 'https://x"y.example/', RuntimeError("down")])

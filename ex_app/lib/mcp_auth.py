@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 import requests
@@ -37,8 +38,9 @@ USER_LOOKUP_TIMEOUT = 10
 # Where the user the gate let in is kept in the ASGI scope
 USER_SCOPE_KEY = "context_agent.mcp_user"
 
-# The documented address of the MCP server, below the address of Nextcloud
-PROXY_PATH = "/index.php/apps/app_api/proxy/context_agent"
+# Where the proxies make this app available, below the address of Nextcloud
+APPAPI_PATH = "/index.php/apps/app_api/proxy/context_agent"
+HARP_PATH = "/exapps/context_agent"
 METADATA_ROUTE = "/.well-known/oauth-protected-resource/mcp"
 ABSOLUTE_URL_ENDPOINT = "/ocs/v2.php/apps/app_api/api/v1/info/nextcloud_url/absolute"
 
@@ -117,13 +119,24 @@ def _clean_url(url: str) -> str | None:
 	return url.rstrip("/").removesuffix("/index.php")
 
 
-async def protected_resource_metadata() -> dict | None:
+def get_proxy_path(headers: Iterable[tuple[bytes, bytes]]) -> str:
+	"""The path the client reached us at; it rejects metadata about any other one.
+
+	Both proxies strip it from the request, but only AppAPI's own proxy adds
+	X-Origin-IP, always and whatever the client sent. EX-APP-HOST does not tell them
+	apart, as AppAPI only sends it if the app is deployed with HaRP. A client that
+	sends X-Origin-IP to HaRP merely gets the other address in its own answer.
+	"""
+	return APPAPI_PATH if any(k == b"x-origin-ip" for k, _ in headers) else HARP_PATH
+
+
+async def protected_resource_metadata(proxy_path: str) -> dict | None:
 	"""Tells clients that Nextcloud's own OAuth server handles the login (RFC 9728)."""
 	public_url = await get_public_url()
 	if public_url is None:
 		return None
 	return {
-		"resource": f"{public_url}{PROXY_PATH}/mcp",
+		"resource": f"{public_url}{proxy_path}/mcp",
 		"authorization_servers": [public_url],
 		"bearer_methods_supported": ["header"],
 		"resource_name": "Nextcloud",
@@ -150,7 +163,7 @@ class MCPAuthGate:
 		authorization = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"authorization"), "")
 		signed_user = scope.get("username")
 		if not authorization or not signed_user:
-			await self._unauthorized(send, bool(authorization))
+			await self._unauthorized(scope, send, bool(authorization))
 			return
 		try:
 			user = await asyncio.to_thread(get_user, authorization)
@@ -160,16 +173,17 @@ class MCPAuthGate:
 			await _respond(send, 503, {"error": "temporarily_unavailable"}, {"Retry-After": "10"})
 			return
 		if user is None or user != signed_user:
-			await self._unauthorized(send, True)
+			await self._unauthorized(scope, send, True)
 			return
 		await self.app({**scope, USER_SCOPE_KEY: user}, receive, send)
 
 	@staticmethod
-	async def _unauthorized(send, has_credentials: bool):
+	async def _unauthorized(scope, send, has_credentials: bool):
 		params = ['error="invalid_token"'] if has_credentials else []
 		public_url = await get_public_url()
 		if public_url is not None:
-			params.append(f'resource_metadata="{public_url}{PROXY_PATH}{METADATA_ROUTE}"')
+			proxy_path = get_proxy_path(scope["headers"])
+			params.append(f'resource_metadata="{public_url}{proxy_path}{METADATA_ROUTE}"')
 		challenge = " ".join(["Bearer", ", ".join(params)]).strip()
 		await _respond(send, 401, {"error": "unauthorized"}, {"WWW-Authenticate": challenge})
 
