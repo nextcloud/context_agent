@@ -57,12 +57,14 @@ def _path_scope(path='/'):
 	return file_path_item(path)
 
 
-def _transfer_scope(source_path, destination_path=None):
-	# without a destination the result goes next to the source
-	items = [file_path_item(source_path)]
-	if destination_path:
-		items.append(file_path_item(destination_path))
-	return items
+def _transfer_scope(source_path, destination_path):
+	return [file_path_item(source_path), file_path_item(destination_path)]
+
+
+def _convert_scope(source_path, destination_path=None):
+	# without a destination the result goes into the folder of the source, which
+	# is not in scope when only the source itself is
+	return _transfer_scope(source_path, destination_path or source_path.rstrip('/').rpartition('/')[0])
 
 
 def _file_link_scope(file_url):
@@ -209,7 +211,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def get_file_tree(path: str = '/', include_metadata = False, depth: int = 1):
 		"""
 		Get the file tree of the user (lists the folders and files the user has in Nextcloud Files)
-		Folders are always listed; files only in the folders you have access to.
+		Folders are always listed; files only if you have access to them.
 		:param path: the path to enumerate. It should be relative to the root directory like /Media and NOT /userid/files/Media
 		:param include_metadata: include the etag, file/folder id, last modified times, etc. with the file/folder paths
 		:param depth: how many directory levels should be included in output. Default = 1 (only specified directory). Min depth = 1, max depth = 5.
@@ -232,7 +234,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {
 			'entries': entries,
 			'not_listed': 'Files in these folders are outside your scope and not listed: ' + ', '.join(hidden_folders)
-				+ '. If the user wants them, call request_access with app "files" and item "path:<folder>".',
+				+ '. If the user wants them, call request_access with app "files" and item "path:<folder>", or "path:<file>" for a single file.',
 		}
 
 	@tool
@@ -242,7 +244,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def find_file_by_name(name: str):
 		"""
 		Find files and folders by name anywhere in the user's files, also outside the folders you have access to.
-		Use it to locate a file the user names, then read it, or ask for access to its folder if you have none.
+		Use it to locate a file the user names, then read it, or ask for access to it if you have none.
 		:param name: a part of the file or folder name, case-insensitive
 		:return: the paths of at most 50 matches, nothing else about them
 		"""
@@ -442,7 +444,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return href
 
 	@tool
-	@scoped(_transfer_scope)
+	@scoped(_convert_scope)
 	@impulse(transfer_radius)
 	@reversibility(destination_write_reversibility)
 	@item_count(1)

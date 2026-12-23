@@ -16,12 +16,14 @@ from langchain_core.tools import tool  # noqa: E402
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, get_impulse_hook, highlighted_arguments, impulse  # noqa: E402
 from ex_app.lib.all_tools.lib.scope import (  # noqa: E402
+	MAX_CHECKED_ITEMS,
 	NEW_ITEM,
 	OutOfScopeError,
 	add_created_item,
 	ScopeCheckError,
 	add_scope_check,
 	filter_files_in_scope,
+	filter_items_in_scope,
 	find_out_of_scope,
 	forget_scope,
 	get_scope_items,
@@ -41,6 +43,7 @@ class FakeNextcloud:
 		self.allowed = set(allowed)
 		self.supported = supported
 		self.requests = []
+		self.entries = []
 
 	@property
 	async def user(self):
@@ -50,15 +53,19 @@ class FakeNextcloud:
 	async def capabilities(self):
 		return {'assistant': {'version': '4.4.0', 'agent_scope': self.supported}}
 
-	async def ocs(self, method, url, params=None, **kwargs):
+	async def ocs(self, method, url, params=None, json=None, **kwargs):
 		self.requests.append(url)
 		self.params = params
 		if url.endswith('/api/v1/agent'):
-			return {'agent': {'id': 99, 'isScopeSet': True}}
+			return {'agent': {'id': 99, 'isUnrestricted': False}}
+		if url.endswith('/scope-checks'):
+			agent_id = int(url.split('/')[-2])
+			self.json = json
+			return {'inScope': [(agent_id, item['app'], item['itemId']) in self.allowed for item in json['items']]}
 		_, _, rest = url.partition('/api/v1/scope/')
+		if '/' not in rest:
+			return {'isUnrestricted': False, 'entries': self.entries}
 		agent_id, app, *item = rest.split('/', 2)
-		if (params or {}).get('newItem') == 'true':
-			item = [NEW_ITEM]
 		return {'inScope': (int(agent_id), app, item[0] if item else None) in self.allowed}
 
 
@@ -167,6 +174,72 @@ def test_everything_runs_when_the_assistant_keeps_no_scope():
 	assert nc.requests == []
 
 
+class NoCapabilities(FakeNextcloud):
+	@property
+	async def capabilities(self):
+		raise RuntimeError('503')
+
+
+def test_a_failed_capabilities_request_does_not_turn_the_scope_off():
+	nc = NoCapabilities(user='rosa')
+	for check in (
+		lambda: find_out_of_scope(nc, list_board_cards, {'board_id': 1}, 'deck'),
+		lambda: filter_files_in_scope(nc, ['Other/notes.md']),
+	):
+		try:
+			run(check())
+		except ScopeCheckError:
+			continue
+		raise AssertionError('nothing may run while the scope is unknown')
+	# the item exists already, so registering it must not fail the creation
+	run(add_created_item(nc, 'deck', 'board:12'))
+
+
+def test_no_assistant_app_means_no_scope():
+	class NoAssistant(FakeNextcloud):
+		@property
+		async def capabilities(self):
+			return {'files': {}}
+
+	assert run(find_out_of_scope(NoAssistant(user='sven'), list_board_cards, {'board_id': 1}, 'deck')) == []
+
+
+def test_many_items_are_checked_in_few_requests():
+	from ex_app.lib.all_tools.lib.scope import attached_file_ids
+
+	items = [('deck', f'board:{i}') for i in range(MAX_CHECKED_ITEMS + 1)]
+	nc = FakeNextcloud(user='tina', allowed={(99, 'deck', 'board:7'), (99, 'deck', f'board:{MAX_CHECKED_ITEMS}')})
+
+	async def check():
+		attached_file_ids.set((21,))
+		return await filter_items_in_scope(nc, items + items)
+
+	assert run(check()) == {('deck', 'board:7'), ('deck', f'board:{MAX_CHECKED_ITEMS}')}
+	assert len([url for url in nc.requests if url.endswith('/agent/99/scope-checks')]) == 2
+	assert nc.json['attachedFileIds'] == [21]
+
+
+def test_a_failed_or_incomplete_check_of_many_items_opens_nothing_up():
+	class Broken(FakeNextcloud):
+		def __init__(self, answer, **kwargs):
+			super().__init__(**kwargs)
+			self.answer = answer
+
+		async def ocs(self, method, url, **kwargs):
+			if not url.endswith('/scope-checks'):
+				return await super().ocs(method, url, **kwargs)
+			if self.answer is None:
+				raise RuntimeError('500')
+			return {'inScope': self.answer}
+
+	for user, answer in (('uma', None), ('vera', [])):
+		try:
+			run(filter_items_in_scope(Broken(answer, user=user), [('deck', 'board:1')]))
+		except ScopeCheckError:
+			continue
+		raise AssertionError('an unanswered item must not be left out silently or opened up')
+
+
 def test_answers_are_cached_until_forgotten():
 	nc = FakeNextcloud(user='dave', allowed=set())
 
@@ -195,18 +268,17 @@ async def create_board(title: str):
 def test_creating_is_checked_as_a_new_item_of_its_app():
 	nc = FakeNextcloud(user='quinn', allowed={(99, 'deck', NEW_ITEM)})
 	assert run(find_out_of_scope(nc, create_board, {'title': 'Sprint 13'}, 'deck')) == []
-	assert nc.requests[-1].endswith('/scope/99/deck')
-	assert nc.params == {'newItem': 'true'}
+	assert nc.requests[-1].endswith('/scope/99/deck/new')
 
 	# answers are cached per user, so another user has nothing in scope
 	assert run(find_out_of_scope(FakeNextcloud(user='petra'), create_board, {'title': 'Sprint 13'}, 'deck')) == [('deck', NEW_ITEM)]
 
 
-def test_a_refused_creation_tells_the_model_to_ask_for_the_app():
+def test_a_refused_creation_tells_the_model_to_ask_for_new_items_only():
 	message = str(OutOfScopeError([('deck', NEW_ITEM)]))
 	assert 'creating new items in app "deck"' in message
-	assert 'with the app and no item' in message
-	assert 'no item' not in str(OutOfScopeError([('deck', 'board:2')]))
+	assert 'with the app and item "new"' in message
+	assert '"new"' not in str(OutOfScopeError([('deck', 'board:2')]))
 
 
 def test_file_paths_keep_their_slashes_in_the_url():
@@ -284,13 +356,14 @@ def test_request_access_turns_away_made_up_items_before_the_user_is_asked():
 	assert run(get_scope_items(request_access, {'app': 'calendar', 'item': 'calendar:personal', 'reason': 'r'}, None)) == []
 	assert run(get_scope_items(request_access, {'app': 'deck', 'reason': 'r'}, None)) == []
 	assert run(get_scope_items(request_access, {'app': 'files', 'item': 'file:5731', 'reason': 'r'}, None)) == []
+	assert run(get_scope_items(request_access, {'app': 'deck', 'item': NEW_ITEM, 'reason': 'r'}, None)) == []
 	try:
 		run(get_scope_items(request_access, {'app': 'files', 'item': 'id:5731', 'reason': 'r'}, None))
 	except ScopeCheckError as e:
 		assert 'file:<file ID>' in str(e)
 	else:
 		raise AssertionError('a file named in a form the Assistant does not take must not reach the user')
-	for args in ({'app': 'calendar', 'item': 'Deck: Sprint 12'}, {'app': 'Deck'}, {'app': 'deck', 'item': 12}, {'app': 'deck', 'item': NEW_ITEM}):
+	for args in ({'app': 'calendar', 'item': 'Deck: Sprint 12'}, {'app': 'Deck'}, {'app': 'deck', 'item': 12}, {'app': 'mail', 'item': NEW_ITEM}):
 		try:
 			run(get_scope_items(request_access, {**args, 'reason': 'r'}, None))
 		except ScopeCheckError as e:
@@ -319,6 +392,33 @@ def test_request_access_turns_away_files_that_do_not_exist():
 		assert run(get_scope_items(request_access, {'app': 'files', 'item': 'path:/Projects/Sub/x.md', 'reason': 'r'}, None)) == []
 
 
+def test_request_access_takes_the_path_literally():
+	from unittest.mock import patch
+
+	async def propfind(_nc, _user_id, path):
+		return 12 if path == '/My Photos/cat.jpg' else None
+
+	with patch('ex_app.lib.all_tools.lib.files._propfind_file_id', propfind):
+		request_access = make_request_access_tool(FakeNextcloud(user='lena'))
+		assert run(get_scope_items(request_access, {'app': 'files', 'item': 'path:/My Photos/cat.jpg', 'reason': 'r'}, None)) == []
+		try:
+			# the Assistant would not find this one, so confirming it would grant nothing
+			run(get_scope_items(request_access, {'app': 'files', 'item': 'path:/My%20Photos/cat.jpg', 'reason': 'r'}, None))
+		except ScopeCheckError as e:
+			assert 'find_file_by_name' in str(e)
+		else:
+			raise AssertionError('an encoded path must not reach the user')
+
+
+def test_request_access_takes_long_paths():
+	from unittest.mock import AsyncMock, patch
+
+	with patch('ex_app.lib.all_tools.lib.files.get_file_id_by_path', AsyncMock(return_value=12)):
+		request_access = make_request_access_tool(FakeNextcloud(user='lena'))
+		item = 'path:/' + 'Documents/' * 100 + 'plan.md'
+		assert run(get_scope_items(request_access, {'app': 'files', 'item': item, 'reason': 'r'}, None)) == []
+
+
 def test_request_access_shows_the_reason_rather_than_the_ids():
 	request_access = make_request_access_tool(FakeNextcloud(user='ivan'))
 	args = {'app': 'deck', 'item': 'board:1', 'reason': 'The user asked for the cards'}
@@ -329,6 +429,16 @@ def test_files_are_listed_when_their_folder_is_in_scope():
 	nc = FakeNextcloud(user='judy', allowed={(99, 'files', 'path:/Projects'), (99, 'files', 'path:/')})
 	paths = ['Projects/plan.md', 'Other/notes.md', 'top.txt']
 	assert run(filter_files_in_scope(nc, paths)) == {'Projects/plan.md', 'top.txt'}
+
+
+def test_a_file_in_scope_on_its_own_is_listed_without_its_neighbours():
+	nc = FakeNextcloud(user='wim')
+	nc.entries = [
+		{'app': 'deck', 'itemId': None, 'name': None},
+		{'app': 'files', 'itemId': 'file:12', 'name': '/Other/plan.pdf'},
+		{'app': 'files', 'itemId': 'file:13', 'name': None},
+	]
+	assert run(filter_files_in_scope(nc, ['Other/plan.pdf', 'Other/notes.md'])) == {'Other/plan.pdf'}
 
 
 def test_all_files_are_listed_when_the_assistant_keeps_no_scope():

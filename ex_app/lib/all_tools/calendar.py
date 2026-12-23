@@ -148,8 +148,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		'</d:propfind>'
 	)
 
-	async def find_calendar(calendar_name):
-		"""The DAV properties of the user's calendar with this name"""
+	async def find_calendars(calendar_name):
+		"""The DAV properties of the user's calendars with this name, which need not be unique"""
 		user_id = await nc.user
 		response = await nc_dav_request(
 			nc,
@@ -158,18 +158,23 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/xml; charset=utf-8", "Depth": "1"},
 			data=CALENDAR_PROPFIND,
 		)
-		for entry in ET.fromstring(response.text).findall('{DAV:}response'):
-			displayname = entry.find('.//{DAV:}displayname')
-			if displayname is not None and displayname.text == calendar_name:
-				return entry
-		raise ValueError(f'No calendar named {calendar_name!r}')
+		entries = [
+			entry for entry in ET.fromstring(response.text).findall('{DAV:}response')
+			if entry.findtext('.//{DAV:}displayname') == calendar_name
+		]
+		if not entries:
+			raise ValueError(f'No calendar named {calendar_name!r}')
+		return entries
 
 	async def calendar_scope(calendar_name=None):
-		"""A calendar is in scope by its URI; without a name all calendars are, so the whole app"""
+		"""A calendar is in scope by its URI; without a name all calendars are, so the whole app.
+		The tools take any one of several calendars with the same name, so all of them are needed."""
 		if not calendar_name:
 			return 'calendar', None
-		href = (await find_calendar(calendar_name)).find('{DAV:}href')
-		return 'calendar', 'calendar:' + unquote((href.text or '').rstrip('/').rsplit('/', 1)[-1])
+		return [
+			('calendar', 'calendar:' + unquote(entry.findtext('{DAV:}href', '').rstrip('/').rsplit('/', 1)[-1]))
+			for entry in await find_calendars(calendar_name)
+		]
 
 	async def calendar_radius(calendar_name):
 		"""Who can reach this calendar: is it shared out, or owned by somebody else?
@@ -179,7 +184,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		everything put into it. Both are read off the calendar's DAV properties.
 		"""
 		user_id = await nc.user
-		entry = await find_calendar(calendar_name)
+		entry = (await find_calendars(calendar_name))[0]
 		radius = ImpulseRadius.SELF
 		owner = entry.find('.//{DAV:}owner/{DAV:}href')
 		if owner is not None and (owner.text or '').rstrip('/').rsplit('/', 1)[-1] != user_id:

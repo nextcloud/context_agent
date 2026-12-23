@@ -10,7 +10,7 @@ from os.path import dirname
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.decorator import timed_memoize
-from ex_app.lib.all_tools.lib.scope import add_scope_check, is_scope_supported, make_request_access_tool
+from ex_app.lib.all_tools.lib.scope import ScopeCheckError, add_scope_check, is_scope_supported, make_request_access_tool
 from ex_app.lib.all_tools.lib.impulse import (
 	DEFAULT_DESTRUCTIVE_THRESHOLD,
 	DEFAULT_IMPULSE_THRESHOLD,
@@ -136,7 +136,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 			print(f"{function_name} not found in {module_name}.")
 
 	# not a module of its own: it must not depend on the tools the administrator enables
-	if await is_scope_supported(nc):
+	try:
+		scope_supported = await is_scope_supported(nc)
+	except ScopeCheckError:
+		# each call is checked again when it runs, so the agent may need to ask for access by then
+		scope_supported = True
+	if scope_supported:
 		request_access = make_request_access_tool(nc)
 		request_access.metadata = {**(request_access.metadata or {}), TOOL_MODULE_METADATA_KEY: SCOPE_TOOL_MODULE}
 		tools.append(request_access)

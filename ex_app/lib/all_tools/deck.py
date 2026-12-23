@@ -24,7 +24,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
+from ex_app.lib.all_tools.lib.scope import add_created_item, filter_items_in_scope, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.all_tools.lib.users import display_name
@@ -388,9 +388,16 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def list_boards():
 		"""
 		List all existing kanban boards available in the Nextcloud Deck app for the current user with their available info
+		Boards outside your scope are listed with their id and title only.
 		:return: a dictionary with all decks of the user
 		"""
-		return json.dumps(await list_live_boards('?details=true'))
+		boards = await list_live_boards('?details=true')
+		in_scope = await filter_items_in_scope(nc, [board_item(board['id']) for board in boards])
+		return json.dumps([
+			board if board_item(board['id']) in in_scope
+			else {'id': board['id'], 'title': board.get('title'), 'in_scope': False}
+			for board in boards
+		])
 
 	@tool
 	@new_item_in('deck')

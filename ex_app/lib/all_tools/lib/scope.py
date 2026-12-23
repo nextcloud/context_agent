@@ -8,7 +8,6 @@ scope limits with :func:`unscoped`. A tool that creates a container item declare
 the app with :func:`new_item_in`. A tool with neither is checked by the app of
 its module as a whole; a module nobody mapped counts as an app of its own name.
 """
-import asyncio
 import contextvars
 import re
 import time
@@ -30,9 +29,15 @@ AGENT_URL = '/ocs/v2.php/apps/assistant/api/v1/agent'
 SCOPE_URL = '/ocs/v2.php/apps/assistant/api/v1/scope'
 CREATED_ITEMS_URL = '/ocs/v2.php/apps/assistant/api/v1/agent/created-items'
 
-# The item of a call that creates one: the agent may when the app or any of its items is in scope.
-# Not in the form of an item ID, so request_access does not take it.
+# The item of a call that creates one. The user can allow just this, which opens none of
+# the items the app already has; a whole app in scope covers it too.
 NEW_ITEM = 'new'
+
+# The apps the agent creates container items in, the only ones NEW_ITEM can be requested for
+NEW_ITEM_APPS = ('deck', 'spreed', 'tables', 'forms', 'collectives')
+
+# The Assistant checks at most this many items per request
+MAX_CHECKED_ITEMS = 500
 
 # The app each tool module belongs to, for tools that do not declare their items.
 # None: the module touches nothing the scope limits (the web, the agent's own memories).
@@ -116,7 +121,7 @@ class OutOfScopeError(Exception):
 		names = ', '.join(describe_item(app, item_id) for app, item_id in items)
 		request = "with the same app and item"
 		if any(item_id == NEW_ITEM for _, item_id in items):
-			request += " (to create something, with the app and no item)"
+			request += f' (to create something, with the app and item "{NEW_ITEM}")'
 		super().__init__(
 			f"Not in the scope the user gave you: {names}. Do not try to reach it with other tools."
 			f" If the user asked for it, call request_access {request}, so the user can allow it;"
@@ -172,7 +177,7 @@ def file_id_item(file_id) -> tuple[str, str]:
 
 def new_item_in(app: str):
 	"""Declare that a tool creates a container item in the app, which it may when the app
-	or any of its items is in scope; the tool adds the new item with :func:`add_created_item`::
+	or :data:`NEW_ITEM` is in scope; the tool adds the new item with :func:`add_created_item`::
 
 		@tool
 		@new_item_in('deck')
@@ -219,12 +224,15 @@ async def get_scope_items(tool, tool_args: dict, module: str | None) -> list[tup
 
 @timed_memoize(SCOPE_CACHE_TTL)
 async def is_scope_supported(nc: AsyncNextcloudApp) -> bool:
-	"""Whether the Assistant app keeps a scope; without it every call is allowed, as before."""
+	"""Whether the Assistant app keeps a scope; without it every call is allowed, as before.
+
+	:raises ScopeCheckError: when that cannot be found out, so a failed request does not turn the scope off
+	"""
 	try:
 		caps = await nc.capabilities
-		return bool(caps['assistant'].get('agent_scope', False))
-	except Exception:  # noqa: BLE001 - no Assistant app means no scope
-		return False
+		return bool((caps.get('assistant') or {}).get('agent_scope', False))
+	except Exception as e:  # noqa: BLE001 - only an answer without the capability means no scope
+		raise ScopeCheckError(f'Could not find out whether the user limits your scope: {e}') from e
 
 
 @timed_memoize(SCOPE_CACHE_TTL)
@@ -260,16 +268,12 @@ async def is_in_scope(nc: AsyncNextcloudApp, agent_id: int, app: str, item_id: s
 	if cached is not None and now - cached[0] < SCOPE_CACHE_TTL:
 		return cached[1]
 	url = f'{SCOPE_URL}/{agent_id}/{quote(app, safe="")}'
-	params = {}
-	if item_id == NEW_ITEM:
-		params['newItem'] = 'true'
-	elif item_id is not None:
+	if item_id is not None:
 		# the route takes slashes in item IDs ("path:/a/b") as they are
 		url += '/' + quote(item_id, safe='/:')
-	if attached:
-		params['attachedFileIds'] = ','.join(str(file_id) for file_id in attached)
+	params = {'attachedFileIds': ','.join(str(file_id) for file_id in attached)} if attached else None
 	try:
-		response = await nc.ocs('GET', url, params=params or None)
+		response = await nc.ocs('GET', url, params=params)
 	except Exception as e:  # noqa: BLE001 - an unanswered check keeps the call from running
 		raise ScopeCheckError(f'Could not check the scope of the user: {e}') from e
 	in_scope = bool(response.get('inScope', False))
@@ -298,29 +302,71 @@ async def add_created_item(nc: AsyncNextcloudApp, app: str, item_id: str) -> Non
 	on the model's word. The item exists either way, so a failure here only costs the agent
 	a request for access later.
 	"""
-	if not await is_scope_supported(nc):
-		return
 	try:
+		if not await is_scope_supported(nc):
+			return
 		await nc.ocs('POST', CREATED_ITEMS_URL, json={'app': app, 'itemId': item_id})
 	except Exception as e:  # noqa: BLE001 - the item was created, this only saves a later question
 		print(f'Could not add the new item {item_id} of {app} to the scope: {e!r}')
 	forget_scope(await nc.user)
 
 
-async def filter_files_in_scope(nc: AsyncNextcloudApp, paths: list[str]) -> set[str]:
-	"""The paths among these, relative to the user's files, whose folder is in scope.
-	A folder covers everything below it, so one check per folder decides for its files.
+async def filter_items_in_scope(nc: AsyncNextcloudApp, items: list[tuple[str, str | None]]) -> set[tuple[str, str | None]]:
+	"""The items among these that are in scope, for tools that list more than the agent may read.
 
 	:raises ScopeCheckError: when that cannot be found out
 	"""
-	if not await is_scope_supported(nc):
-		return set(paths)
-	agent_id = await get_agent_id(nc)
-	folders = {path: path.rstrip('/').rpartition('/')[0] for path in paths}
-	distinct = sorted(set(folders.values()))
-	answers = await asyncio.gather(*(is_in_scope(nc, agent_id, *file_path_item(folder)) for folder in distinct))
-	in_scope = {folder for folder, answer in zip(distinct, answers) if answer}
-	return {path for path, folder in folders.items() if folder in in_scope}
+	distinct = list(dict.fromkeys(items))
+	if not distinct or not await is_scope_supported(nc):
+		return set(distinct)
+	url = f'{AGENT_URL}/{await get_agent_id(nc)}/scope-checks'
+	in_scope = set()
+	for start in range(0, len(distinct), MAX_CHECKED_ITEMS):
+		chunk = distinct[start:start + MAX_CHECKED_ITEMS]
+		try:
+			response = await nc.ocs('POST', url, json={
+				'items': [{'app': app, 'itemId': item_id} for app, item_id in chunk],
+				'attachedFileIds': list(attached_file_ids.get()),
+			})
+			answers = response['inScope']
+		except Exception as e:  # noqa: BLE001 - an unanswered check opens nothing up
+			raise ScopeCheckError(f'Could not check the scope of the user: {e}') from e
+		if len(answers) != len(chunk):
+			raise ScopeCheckError('Could not check the scope of the user: some items were not answered')
+		in_scope.update(item for item, answer in zip(chunk, answers) if answer)
+	return in_scope
+
+
+async def get_single_files_in_scope(nc: AsyncNextcloudApp) -> set[str]:
+	"""The paths of the files the user put into the scope on their own, relative to their files.
+
+	:raises ScopeCheckError: when they cannot be found out
+	"""
+	try:
+		scope = await nc.ocs('GET', f'{SCOPE_URL}/{await get_agent_id(nc)}')
+		return {
+			entry['name'].strip('/') for entry in scope['entries']
+			if entry['app'] == 'files' and (entry['itemId'] or '').startswith('file:') and entry['name']
+		}
+	except ScopeCheckError:
+		raise
+	except Exception as e:  # noqa: BLE001 - an unanswered request opens nothing up
+		raise ScopeCheckError(f'Could not get the scope of the user: {e}') from e
+
+
+async def filter_files_in_scope(nc: AsyncNextcloudApp, paths: list[str]) -> set[str]:
+	"""The files among these paths, relative to the user's files, that are in scope.
+	A folder covers everything below it, so one check per folder decides for its files;
+	only for the others it matters which files the user added on their own.
+
+	:raises ScopeCheckError: when that cannot be found out
+	"""
+	folders = {path: file_path_item(path.rstrip('/').rpartition('/')[0]) for path in paths}
+	folders_in_scope = await filter_items_in_scope(nc, list(folders.values()))
+	in_scope = {path for path, folder in folders.items() if folder in folders_in_scope}
+	if len(in_scope) < len(folders):
+		in_scope |= folders.keys() & await get_single_files_in_scope(nc)
+	return in_scope
 
 
 def add_scope_check(nc: AsyncNextcloudApp, tool, module: str | None) -> None:
@@ -348,11 +394,13 @@ REQUEST_ACCESS_TOOL_NAME = 'request_access'
 
 # the forms the Assistant accepts an app and an item in
 _APP_RE = re.compile(r'^[a-z0-9_]{1,64}$')
-_ITEM_RE = re.compile(r'^[a-z_]+:.{1,240}$', re.DOTALL)
+_ITEM_RE = re.compile(r'^(path:.+|[a-z_]+:.{1,240})$', re.DOTALL)
 
 
 def _requested_item(app, item=None):
 	"""Turn a request for an item the model made up away before the user is asked about it"""
+	if item == NEW_ITEM and app in NEW_ITEM_APPS:
+		return []
 	if not isinstance(app, str) or _APP_RE.match(app) is None or (item is not None and (not isinstance(item, str) or _ITEM_RE.match(item) is None)):
 		raise ValueError(
 			'request_access takes the app and the item exactly as a tool named them when it refused a call,'
@@ -385,16 +433,16 @@ def make_request_access_tool(nc: AsyncNextcloudApp):
 	from ex_app.lib.all_tools.lib.files import get_file_id_by_path
 
 	async def requested_item(app, item=None):
-		"""A path that does not exist would grant the closest folder above it, often the
-		whole of the user's files, so the model has to find the file first"""
+		"""The Assistant grants no path that does not exist, so the model has to find the file first"""
 		_requested_item(app, item)
 		if app == 'files' and item is not None and item.startswith('path:') and item[5:].strip('/'):
 			try:
-				await get_file_id_by_path(nc, item[5:])
+				# the Assistant takes the path literally
+				await get_file_id_by_path(nc, item[5:], try_decoded=False)
 			except Exception as e:
 				raise ValueError(
 					f'There is no {item[5:]!r} in the user\'s files. Find it with find_file_by_name first,'
-					' then ask for the path it has.'
+					' then ask for the path it has. To create it, ask for the folder it goes into.'
 				) from e
 		return []
 
@@ -412,7 +460,7 @@ def make_request_access_tool(nc: AsyncNextcloudApp):
 		Only for what the user asked you to work with, after a tool told you it is not in your scope.
 		:param app: the app as named by that tool, e.g. "deck", "spreed" or "files"
 		:param reason: one short sentence telling the user why you need it
-		:param item: the item as named by that tool, e.g. "board:12" or "path:/Projects/plan.md"; leave it out for the whole app
+		:param item: the item as named by that tool, e.g. "board:12" or "path:/Projects/plan.md"; "new" to only create new items in the app; leave it out for the whole app
 		"""
 		forget_scope(await nc.user)
 		if await is_in_scope(nc, await get_agent_id(nc), app, item):

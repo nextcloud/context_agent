@@ -104,8 +104,30 @@ def test_the_file_tree_lists_all_folders_but_only_the_files_in_scope():
 	assert listed == {
 		'entries': ['Projects/', 'Projects/plan.md', 'Other/'],
 		'not_listed': 'Files in these folders are outside your scope and not listed: /Other.'
-			' If the user wants them, call request_access with app "files" and item "path:<folder>".',
+			' If the user wants them, call request_access with app "files" and item "path:<folder>", or "path:<file>" for a single file.',
 	}
+
+
+def test_boards_outside_the_scope_are_listed_by_name_only():
+	import json
+	from unittest.mock import patch
+
+	from ex_app.lib.all_tools import deck
+
+	boards = [
+		{'id': 1, 'title': 'Sprint', 'labels': [{'title': 'Urgent'}], 'users': [{'uid': 'bob'}], 'deletedAt': 0},
+		{'id': 2, 'title': 'Private', 'labels': [{'title': 'Salary'}], 'users': [{'uid': 'bob'}], 'deletedAt': 0},
+	]
+	response = SimpleNamespace(status_code=200, json=lambda: boards)
+
+	async def in_scope(_nc, items):
+		return {item for item in items if item == ('deck', 'board:1')}
+
+	tools = {t.name: t for t in asyncio.run(deck.get_tools(markers._FakeNextcloudApp()))}
+	with patch.object(deck, 'nc_request', AsyncMock(return_value=response)), \
+			patch.object(deck, 'filter_items_in_scope', in_scope):
+		listed = json.loads(asyncio.run(tools['list_boards'].coroutine()))
+	assert listed == [boards[0], {'id': 2, 'title': 'Private', 'in_scope': False}]
 
 
 def test_the_file_tree_is_a_plain_list_when_nothing_is_left_out():
@@ -149,10 +171,18 @@ def test_moving_a_file_needs_the_source_and_the_destination():
 	assert _items(files, nc, 'move_file', source_path='/A/x.md', destination_path='/B/x.md') == [
 		('files', 'path:/A/x.md'), ('files', 'path:/B/x.md'),
 	]
-	# a conversion without a destination writes next to its source
-	assert _items(files, nc, 'convert_file', source_path='/A/x.md', target_mime_type='application/pdf') == [
-		('files', 'path:/A/x.md'),
-	]
+
+
+def test_a_conversion_needs_the_folder_it_writes_to():
+	nc = markers._FakeNextcloudApp()
+
+	def items(**args):
+		return _items(files, nc, 'convert_file', target_mime_type='application/pdf', **args)
+
+	assert items(source_path='/A/x.md', destination_path='/B/x.pdf') == [('files', 'path:/A/x.md'), ('files', 'path:/B/x.pdf')]
+	# without a destination it writes next to its source
+	assert items(source_path='/A/x.md') == [('files', 'path:/A/x.md'), ('files', 'path:/A')]
+	assert items(source_path='x.md') == [('files', 'path:/x.md'), ('files', 'path:/')]
 
 
 def test_files_reached_by_id_or_link_are_checked_by_their_id():
@@ -214,6 +244,10 @@ CALENDARS_PROPFIND = '''<?xml version="1.0"?>
 		<d:propstat><d:prop><d:displayname>Personal</d:displayname></d:prop></d:propstat></d:response>
 	<d:response><d:href>/remote.php/dav/calendars/alice/team%20plans/</d:href>
 		<d:propstat><d:prop><d:displayname>Team plans</d:displayname></d:prop></d:propstat></d:response>
+	<d:response><d:href>/remote.php/dav/calendars/alice/work/</d:href>
+		<d:propstat><d:prop><d:displayname>Work</d:displayname></d:prop></d:propstat></d:response>
+	<d:response><d:href>/remote.php/dav/calendars/alice/work-1/</d:href>
+		<d:propstat><d:prop><d:displayname>Work</d:displayname></d:prop></d:propstat></d:response>
 </d:multistatus>'''
 
 
@@ -233,6 +267,13 @@ def test_calendars_are_checked_by_their_uri():
 		('calendar', 'calendar:team plans'),
 	]
 	assert _calendar_items('list_calendars') == []
+
+
+def test_all_calendars_of_the_same_name_are_checked():
+	# the tools may use either of them
+	assert _calendar_items('list_tasks', calendar_name='Work') == [
+		('calendar', 'calendar:work'), ('calendar', 'calendar:work-1'),
+	]
 
 
 def test_tasks_of_all_calendars_need_the_whole_app():
