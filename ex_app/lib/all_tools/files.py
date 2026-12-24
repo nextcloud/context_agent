@@ -21,7 +21,9 @@ from ex_app.lib.all_tools.lib.impulse import (
 )
 from ex_app.lib.all_tools.lib.files import (
 	MAX_FILE_SIZE,
+	SEARCH_INSTEAD,
 	count_file_tree,
+	find_text_in_file as find_text_in_file_at_path,
 	format_fs_node,
 	get_file_content_from_int_link,
 	get_file_id_by_path as resolve_file_id_by_path,
@@ -137,13 +139,19 @@ async def get_tools(nc: AsyncNextcloudApp):
 			if not parseable:
 				length = response.headers.get('Content-Length', '')
 				if length.isdigit() and int(length) > MAX_FILE_SIZE:
-					return f'Failed to read the file: it is too large to download at {length} bytes, the limit is {MAX_FILE_SIZE} bytes'
+					return (
+						f'Failed to read the file: it is too large to download at {length} bytes, '
+						f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+					)
 				# Without a Content-Length the size is only known while reading
 				content = b''
 				async for chunk in await response.iter_content(chunk_size=8192):
 					content += chunk
 					if len(content) > MAX_FILE_SIZE:
-						return f'Failed to read the file: it is too large to download, the limit is {MAX_FILE_SIZE} bytes'
+						return (
+							f'Failed to read the file: it is too large to download, '
+							f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+						)
 				# Nextcloud sends text files with charset=UTF-8, other files have none
 				text = content.decode(response.encoding or 'utf-8', errors='replace')
 		finally:
@@ -156,7 +164,10 @@ async def get_tools(nc: AsyncNextcloudApp):
 				return f'Failed to read the file: {e}'
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
-			return f'Failed to read the file: its text is too large to return at {size} bytes, the limit is {MAX_FILE_SIZE} bytes'
+			return (
+				f'Failed to read the file: its text is too large to return at {size} bytes, '
+				f'the limit is {MAX_FILE_SIZE} bytes. {SEARCH_INSTEAD}'
+			)
 		return text
 
 	@tool
@@ -193,6 +204,23 @@ async def get_tools(nc: AsyncNextcloudApp):
 			return [format_fs_node(fsnode) for fsnode in fsnode_list]
 
 		return [fsnode.user_path for fsnode in fsnode_list]
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def find_text_in_file(file_path: str, text: str, context_lines: int = 1):
+		"""
+		Find a text in one file, also in PDF and office documents, and get only the matching lines.
+		Use it for files too large for get_file_content, or to find something without reading the whole file.
+		Ignores case; no wildcards or regular expressions.
+		:param file_path: the path of the file
+		:param text: the exact text to find, on one line, at least 2 characters
+		:param context_lines: lines to show around each match, 0 to 3. Default = 1
+		:return: "<line number>: <matching line>" and "<line number>- <line around it>"
+		"""
+
+		_validate_path(file_path)
+		return await find_text_in_file_at_path(nc, file_path, text, max(0, min(3, context_lines)))
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -446,6 +474,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		get_file_content,
 		get_file_content_by_file_link,
 		get_file_tree,
+		find_text_in_file,
 		get_folder_tree,
 		get_file_id_by_path,
 		get_file_path_by_id,
