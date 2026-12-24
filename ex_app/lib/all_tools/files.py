@@ -212,7 +212,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Get the file tree of the user (lists the folders and files the user has in Nextcloud Files)
 		Folders are always listed; files only if you have access to them.
-		:param path: the path to enumerate. It should be relative to the root directory like /Media and NOT /userid/files/Media
+		:param path: the folder to list. Default = / (the user's root folder), so there is no need to ask the user for a path. Set it to list a specific folder, e.g. one the user named or one from an earlier listing. It is relative to the root folder, without a /userid/files prefix
 		:param include_metadata: include the etag, file/folder id, last modified times, etc. with the file/folder paths
 		:param depth: how many directory levels should be included in output. Default = 1 (only specified directory). Min depth = 1, max depth = 5.
 		:return:

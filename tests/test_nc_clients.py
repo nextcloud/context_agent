@@ -10,8 +10,10 @@ or via pytest when available.
 """
 import asyncio
 import functools
+import gc
 import os
 import sys
+import weakref
 
 os.environ.setdefault("APP_ID", "context_agent")
 os.environ.setdefault("APP_HOST", "127.0.0.1")
@@ -197,6 +199,25 @@ def test_eviction_drops_the_tools_cached_for_the_client():
 	finally:
 		tools_module.get_tools = get_tools
 	assert built_with == [nc, nc2], "tools bound to a closed client survived its eviction"
+
+
+@_with_fakes
+def test_eviction_releases_the_client_from_every_cache():
+	# Not get_tools: every other timed_memoize cache holds its client as well
+	@tools_module.timed_memoize(60)
+	async def cached(nc):
+		return "a result"
+
+	async def run():
+		async with nc_clients.user_client("alice") as nc:
+			await cached(nc)
+		await nc_clients.close_idle_clients(idle_timeout=0)
+		return weakref.ref(nc)
+
+	evicted = asyncio.run(run())
+	_AsyncNc.created.clear()
+	gc.collect()
+	assert evicted() is None, "a cache kept the client of an evicted user alive"
 
 
 @_with_fakes

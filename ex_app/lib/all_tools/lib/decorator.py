@@ -4,6 +4,21 @@ import functools
 import time
 from functools import wraps
 
+# Every function decorated with timed_memoize, so a user can be dropped from all of
+# their caches at once when their client is closed
+_memoized = []
+
+
+def forget_user(user_id: str):
+	"""Drop what every timed_memoize cache holds for user_id, without awaiting anything.
+
+	Each cache holds on to the client its result was built with, so without this a
+	user's closed client stays in memory until that user comes back.
+	"""
+	for memoized in _memoized:
+		memoized.forget(user_id)
+
+
 # cache for get_tools
 # needs NextcloudApp as first arg in the cached function
 def timed_memoize(timeout):
@@ -49,5 +64,6 @@ def timed_memoize(timeout):
 
 		wrapper.cache_invalidate = cache_invalidate
 		wrapper.forget = forget
+		_memoized.append(wrapper)
 		return wrapper
 	return decorator
