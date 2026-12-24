@@ -157,6 +157,41 @@ def test_denied_call_with_other_arguments_is_asked_about():
 	assert snapshot.next == (CONFIRM_TOOLS_NODE,), snapshot.next
 
 
+@tool('request_access')
+@impulse(_lookup_fails)
+@reversibility(Reversibility.REVERSIBLE)
+@item_count(1)
+async def ask_for_access(app: str, reason: str, item: str | None = None):
+	"""Ask for access; always confirmed, like the real tool."""
+	return 'granted'
+
+
+def _access_requests(*requests):
+	return asyncio.run(_run(
+		_scripted_model(*(('request_access', request) for request in requests)),
+		[ask_for_access],
+		{'messages': [HumanMessage('read the notes')]},
+		_deny,
+	))[0]
+
+
+def test_denied_access_request_is_not_repeated_with_another_reason():
+	snapshot = _access_requests(
+		{'app': 'files', 'item': 'path:/a.md', 'reason': 'to read it'},
+		{'app': 'files', 'item': 'path:/a.md', 'reason': 'you asked me to read it'},
+	)
+	assert snapshot.next == (), snapshot.next
+	assert snapshot.values['messages'][-1].content == FINAL_ANSWER
+
+
+def test_denied_access_request_does_not_rule_out_another_item():
+	snapshot = _access_requests(
+		{'app': 'files', 'item': 'path:/a.md', 'reason': 'to read it'},
+		{'app': 'files', 'item': 'path:/b.md', 'reason': 'to read it'},
+	)
+	assert snapshot.next == (CONFIRM_TOOLS_NODE,), snapshot.next
+
+
 def test_typed_reply_does_not_forbid_the_call():
 	snapshot, _ = asyncio.run(_run(
 		_scripted_model(('share_note', {'path': '/Notes/a.md'})),
@@ -174,6 +209,20 @@ def test_cancel_marks_the_calls_as_denied():
 	assert all(m.additional_kwargs.get(OUTCOME_KEY) == OUTCOME_DENIED for m in answers), answers
 	assert all(m.status == 'error' for m in answers), answers
 	assert 'Do not make this call again' in answers[0].content, answers[0].content
+
+
+def test_cancelled_access_request_only_rules_out_its_item():
+	calls = [
+		_call('request_access', {'app': 'files', 'item': 'path:/Other/notes.md', 'reason': 'to read it'}, 'c1'),
+		_call('request_access', {'app': 'deck', 'reason': 'to list cards'}, 'c2'),
+	]
+	item, whole_app = answer_denied_calls(calls, '')
+	assert 'path:/Other/notes.md in app "files"' in item.content, item.content
+	assert 'the whole app "deck"' in whole_app.content, whole_app.content
+	for answer in (item, whole_app):
+		assert 'Do not make this call again' not in answer.content, answer.content
+		assert 'this item again or another one' in answer.content, answer.content
+		assert answer.additional_kwargs.get(OUTCOME_KEY) == OUTCOME_DENIED, answer.additional_kwargs
 
 
 def test_typed_reply_is_passed_on_without_marking_a_denial():

@@ -28,7 +28,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	is_always_allowed,
 	is_always_confirmed,
 )
-from ex_app.lib.all_tools.lib.scope import REQUEST_ACCESS_TOOL_NAME
+from ex_app.lib.all_tools.lib.scope import REQUEST_ACCESS_TOOL_NAME, describe_item
 
 # The two tool nodes hold the same tools; only one of them is interrupted before.
 # Which one a batch of calls is routed to is decided by the ConfirmationPolicy.
@@ -182,6 +182,19 @@ def handle_tool_error(state) -> dict:
 	}
 
 
+def _denied_content(tool_call) -> str:
+	"""What the agent is told about a call the user cancelled."""
+	if tool_call["name"] != REQUEST_ACCESS_TOOL_NAME:
+		return ("The user denied the tool call. Do not make this call again in this conversation."
+		        " If the task cannot be completed without it, stop and tell the user what you could not do.")
+	args = tool_call.get("args") or {}
+	# models take a refusal for one file as one for its folder, or for every request
+	return (f"The user did not give you access to {describe_item(args.get('app'), args.get('item'))}."
+	        " Stop here and tell the user what you could not do. This answer only counts until the user's next message:"
+	        " if that asks for something outside the scope, be it this item again or another one in the same folder"
+	        f" or app, call {REQUEST_ACCESS_TOOL_NAME} for it right away.")
+
+
 def answer_denied_calls(tool_calls, user_text: str) -> list[ToolMessage]:
 	"""Answer the calls the user did not confirm.
 
@@ -189,16 +202,15 @@ def answer_denied_calls(tool_calls, user_text: str) -> list[ToolMessage]:
 	agent, and may well ask for the very same call, e.g. "yes, go ahead".
 	"""
 	if user_text != '':
-		content = (f"The user denied the tool call. The user said: '{user_text}'."
-		           " Continue assisting and adapt the tool call to follow the user's instructions.")
+		steering = (f"The user denied the tool call. The user said: '{user_text}'."
+		            " Continue assisting and adapt the tool call to follow the user's instructions.")
 		additional_kwargs = {}
 	else:
-		content = ("The user denied the tool call. Do not make this call again in this conversation."
-		           " If the task cannot be completed without it, stop and tell the user what you could not do.")
+		steering = None
 		additional_kwargs = {OUTCOME_KEY: OUTCOME_DENIED}
 	return [
 		ToolMessage(
-			content=content,
+			content=steering or _denied_content(tool_call),
 			tool_call_id=tool_call["id"],
 			name=tool_call["name"],
 			status="error",
@@ -209,7 +221,11 @@ def answer_denied_calls(tool_calls, user_text: str) -> list[ToolMessage]:
 
 
 def _call_key(tool_call) -> tuple[str, str]:
-	return tool_call["name"], json.dumps(tool_call.get("args") or {}, sort_keys=True, default=str)
+	args = tool_call.get("args") or {}
+	if tool_call["name"] == REQUEST_ACCESS_TOOL_NAME:
+		# the reason is worded anew each time, the request is the same
+		args = {"app": args.get("app"), "item": args.get("item")}
+	return tool_call["name"], json.dumps(args, sort_keys=True, default=str)
 
 
 def find_repeated_calls(messages: Sequence[BaseMessage]) -> dict[str, str]:
@@ -217,8 +233,9 @@ def find_repeated_calls(messages: Sequence[BaseMessage]) -> dict[str, str]:
 	last wrote, which was denied, failed :data:`MAX_IDENTICAL_FAILURES` times or was
 	already turned away as a repeat -- by call id, with what happened to it.
 
-	A call repeats another when tool and arguments are the same. A new message from
-	the user starts over, as it may change what the calls are for.
+	A call repeats another when tool and arguments are the same, except for the reason
+	of an access request. A new message from the user starts over, as it may change
+	what the calls are for.
 	"""
 	start = 0
 	for i in range(len(messages) - 1, -1, -1):

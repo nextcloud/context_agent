@@ -124,7 +124,8 @@ class OutOfScopeError(Exception):
 			request += f' (to create something, with the app and item "{NEW_ITEM}")'
 		super().__init__(
 			f"Not in the scope the user gave you: {names}. Do not try to reach it with other tools."
-			f" If the user asked for it, call request_access {request}, so the user can allow it;"
+			f" If the user asked for it, call request_access {request}, so the user can allow it,"
+			" even if they cancelled such a request before;"
 			" if request_access is not available, tell the user they can add it in the Assistant settings."
 		)
 

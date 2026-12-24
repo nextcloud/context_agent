@@ -272,8 +272,10 @@ At the end of each message to the user, if you have carried out a task or answer
 			                       " that scope. Listing the boards, conversations, calendars and other containers always works,"
 			                       " so you can find what the user means. If the user asked you to work with something outside"
 			                       " the scope, call the request_access tool right away: it asks the user for you, so do not ask"
-			                       " them in your reply whether you should, or send them to their settings. Never try to reach"
-			                       " it another way.\n")
+			                       " them in your reply whether you should, or send them to their settings. The scope can change at any"
+			                       " time and a cancelled request only counts until the user's next message, so if they ask for"
+			                       " the same thing again, call the tool again instead of repeating that you have no access."
+			                       " Never try to reach it another way.\n")
 
 		if task['input'].get('memories'):
 			system_prompt_text += "You can remember things from other conversations with the user. If relevant, take into account the following memories:\n\n" + "\n".join(task['input']['memories']) + " Make sure to verify claims from memories if possible as they could be outdated or simply false.\n\n"
