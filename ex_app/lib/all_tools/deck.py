@@ -24,6 +24,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import add_created_item, filter_items_in_scope, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_request
 from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
 from ex_app.lib.all_tools.lib.users import display_name
@@ -102,6 +103,14 @@ async def _comments_since(nc, path: str, since: int) -> list:
 	raise ValueError("This card has too many comments newer than since to list them; use a later since")
 
 
+def board_item(board_id) -> tuple[str, str]:
+	return 'deck', f'board:{int(board_id)}'
+
+
+def _board_scope(board_id):
+	return board_item(board_id)
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 
 	DECK_API = f"{nc.app_cfg.endpoint}/index.php/apps/deck/api/v1.0"
@@ -156,12 +165,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		try:
 			radii = {}
+			boards = {}
 			for board in await list_live_boards():
 				radius = await board_acl_radius(board)
 				for stack in await deck_request('GET', f"/boards/{board['id']}/stacks"):
 					for card in stack.get('cards') or []:
 						radii[card['id']] = radius
+						boards[card['id']] = board['id']
 			cache['cards'] = radii
+			cache['boards'] = boards
 			cache['fetched_at'] = time.monotonic()
 		finally:
 			# Cleared even when the crawl failed, so the next call tries again rather
@@ -186,22 +198,34 @@ async def get_tools(nc: AsyncNextcloudApp):
 			cache['crawl'] = crawl
 		await asyncio.shield(crawl)
 
-	async def card_radius(card_id):
-		"""A comment on a card reaches whoever the card's board reaches."""
-		card_id = int(card_id)
+	async def fresh_card_map(card_id):
+		"""The map of the user's cards, refetched if it is stale or does not know the card"""
 		now = time.monotonic()
 		_forget_stale_card_radii(now)
 		# A map that has just been swept, or was never there, reads as infinitely old
 		# and so gets fetched rather than being trusted while it is still empty.
-		cache = _card_radii.setdefault(await nc.user, {'cards': {}, 'fetched_at': float('-inf'), 'crawl': None})
+		cache = _card_radii.setdefault(await nc.user, {'cards': {}, 'boards': {}, 'fetched_at': float('-inf'), 'crawl': None})
 		age = now - cache['fetched_at']
 		# At most one crawl per call, whether the map went stale or the card is new.
 		if age > CARD_BOARD_TTL or (card_id not in cache['cards'] and age > CARD_BOARD_MISS_INTERVAL):
 			await refresh_card_radii(cache)
-		radius = cache['cards'].get(card_id)
+		return cache
+
+	async def card_radius(card_id):
+		"""A comment on a card reaches whoever the card's board reaches."""
+		card_id = int(card_id)
+		radius = (await fresh_card_map(card_id))['cards'].get(card_id)
 		if radius is None:
 			raise ValueError(f'No board holds a card with id {card_id!r}')
 		return radius
+
+	async def card_board_scope(card_id):
+		"""A comment on a card is in scope with the card's board."""
+		card_id = int(card_id)
+		board_id = (await fresh_card_map(card_id))['boards'].get(card_id)
+		if board_id is None:
+			raise ValueError(f'No board holds a card with id {card_id!r}')
+		return board_item(board_id)
 
 	async def count_cards(board_id, count_limit, stack_id=None):
 		"""The board or stack itself plus its cards, archived ones included.
@@ -358,16 +382,25 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {'board': board.get('title'), 'user': name or await display_name(nc, user_id)}
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_boards():
 		"""
 		List all existing kanban boards available in the Nextcloud Deck app for the current user with their available info
+		Boards outside your scope are listed with their id and title only.
 		:return: a dictionary with all decks of the user
 		"""
-		return json.dumps(await list_live_boards('?details=true'))
+		boards = await list_live_boards('?details=true')
+		in_scope = await filter_items_in_scope(nc, [board_item(board['id']) for board in boards])
+		return json.dumps([
+			board if board_item(board['id']) in in_scope
+			else {'id': board['id'], 'title': board.get('title'), 'in_scope': False}
+			for board in boards
+		])
 
 	@tool
+	@new_item_in('deck')
 	# A new board is shared with nobody yet.
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
@@ -382,12 +415,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 		color = color.lstrip('#')
 		if len(color) != 6 or any(c not in '0123456789abcdefABCDEF' for c in color):
 			raise ValueError(f'The color {color!r} is not a six-digit hex code')
-		return json.dumps(await deck_request('POST', '/boards', {
+		board = await deck_request('POST', '/boards', {
 			'title': title,
 			'color': color,
-		}))
+		})
+		await add_created_item(nc, *board_item(board['id']))
+		return json.dumps(board)
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(assignment_radius)
 	# Whoever it reaches can read and copy the board right away; unsharing it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -415,6 +451,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	# Only the one user losing access is affected, not everybody else the board is shared with.
 	@impulse(ImpulseRadius.INDIVIDUALS)
 	@destructive
@@ -435,6 +472,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await deck_request('DELETE', f'/boards/{board_id}/acl/{acl["id"]}'))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_board_cards(
@@ -522,6 +560,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps([entry for _, entry in cards])
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -559,6 +598,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await deck_request('POST', f'/boards/{board_id}/stacks/{stack_id}/cards', payload))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -577,6 +617,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(assignment_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -595,6 +636,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@destructive
 	# Deck keeps deleted cards around for undoing the deletion.
@@ -612,6 +654,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await deck_request('DELETE', f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}'))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@destructive_if(card_update_overwrites)
 	@reversibility(card_update_reversibility)
@@ -684,6 +727,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await deck_request('PUT', path, payload))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -708,6 +752,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -723,6 +768,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await deck_request('PUT', f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}/archive'))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -738,6 +784,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await deck_request('PUT', f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}/unarchive'))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -756,6 +803,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -776,6 +824,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Stacks ---
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -795,6 +844,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	# The title it replaces is not kept anywhere.
 	@destructive
@@ -824,6 +874,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_board_scope)
 	@impulse(board_radius)
 	@destructive
 	# Deck keeps deleted stacks around for undoing the deletion.
@@ -842,6 +893,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Card Comments (OCS API) ---
 
 	@tool
+	@scoped(card_board_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0, since: Optional[str] = None):
@@ -873,6 +925,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		})
 
 	@tool
+	@scoped(card_board_scope)
 	@impulse(card_radius)
 	# Whoever sees the board may have read it.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -894,6 +947,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('POST', f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments', json=payload))
 
 	@tool
+	@scoped(card_board_scope)
 	@impulse(card_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
@@ -912,6 +966,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(card_board_scope)
 	@impulse(card_radius)
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)

@@ -18,6 +18,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 # Nextcloud Circles member types (same values as in circles.py)
@@ -57,6 +58,10 @@ def _close_gap(match) -> str:
 
 def _strip_ai_disclaimer(markdown: str) -> str:
 	return _DISCLAIMER_RE.sub(_close_gap, markdown)
+
+
+def _collective_scope(collective_id):
+	return 'collectives', f'collective:{int(collective_id)}'
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -189,6 +194,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Collectives ---
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_collectives():
@@ -200,6 +206,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('GET', '/ocs/v2.php/apps/collectives/api/v1.0/collectives'))
 
 	@tool
+	@new_item_in('collectives')
 	@impulse(new_collective_radius)
 	# Trashing it again undoes the collective itself.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -218,9 +225,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 		payload = {'name': name}
 		if emoji:
 			payload['emoji'] = emoji
-		return json.dumps(await nc.ocs('POST', '/ocs/v2.php/apps/collectives/api/v1.0/collectives', json=payload))
+		result = await nc.ocs('POST', '/ocs/v2.php/apps/collectives/api/v1.0/collectives', json=payload)
+		collective = result.get('collective', result) if isinstance(result, dict) else {}
+		if 'id' in collective:
+			await add_created_item(nc, 'collectives', f'collective:{int(collective["id"])}')
+		return json.dumps(result)
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@destructive
 	# It stays in the Collectives trash until someone restores or deletes it there.
@@ -240,6 +252,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Pages (read) ---
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_collective_pages(collective_id: int):
@@ -254,6 +267,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages'))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_page(collective_id: int, page_id: int):
@@ -267,6 +281,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages/{page_id}'))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_page_content(collective_id: int, page_id: int):
@@ -293,6 +308,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return response.text
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_page_trash(collective_id: int):
@@ -308,6 +324,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# --- Pages (write) ---
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -328,6 +345,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
@@ -360,6 +378,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps({'status': 'success', 'page_id': page_id})
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	# The title it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -378,6 +397,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -396,6 +416,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	# The emoji it replaces is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -415,6 +436,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@destructive
 	@reversibility(Reversibility.RECOVERABLE)
@@ -433,6 +455,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('DELETE', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages/{page_id}'))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(trashed_subtree_size)
@@ -447,6 +470,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps(await nc.ocs('PATCH', f'/ocs/v2.php/apps/collectives/api/v1.0/collectives/{collective_id}/pages/trash/{page_id}'))
 
 	@tool
+	@scoped(_collective_scope)
 	@impulse(collective_radius)
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)

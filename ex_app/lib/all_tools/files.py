@@ -30,6 +30,7 @@ from ex_app.lib.all_tools.lib.files import (
 	parse_file_text,
 	trash_enabled,
 )
+from ex_app.lib.all_tools.lib.scope import file_id_item, file_path_item, filter_files_in_scope, scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
 
@@ -46,6 +47,32 @@ def _validate_path(path: str) -> str:
 def _dav_file_url(nc: AsyncNextcloudApp, user_id: str, path: str) -> str:
 	"""The user's DAV URL of a path, escaped: `#`, `?` and `%` stay in the name, and it is ASCII for headers."""
 	return f"{nc.app_cfg.endpoint}/remote.php/dav/files/{quote(user_id, safe='')}/{quote(path.lstrip('/'))}"
+
+
+def _file_path_scope(file_path):
+	return file_path_item(file_path)
+
+
+def _path_scope(path='/'):
+	return file_path_item(path)
+
+
+def _transfer_scope(source_path, destination_path):
+	return [file_path_item(source_path), file_path_item(destination_path)]
+
+
+def _convert_scope(source_path, destination_path=None):
+	# without a destination the result goes into the folder of the source, which
+	# is not in scope when only the source itself is
+	return _transfer_scope(source_path, destination_path or source_path.rstrip('/').rpartition('/')[0])
+
+
+def _file_link_scope(file_url):
+	return file_id_item(get_file_id_from_file_url(file_url))
+
+
+def _file_id_scope(file_id):
+	return file_id_item(file_id)
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -114,6 +141,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return count
 
 	@tool
+	@scoped(_file_path_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_file_content(file_path: str):
@@ -160,6 +188,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return text
 
 	@tool
+	@scoped(_file_link_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_file_content_by_file_link(file_url: str):
@@ -176,11 +205,13 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await get_file_content_from_int_link(nc, file_url)
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_file_tree(path: str = '/', include_metadata = False, depth: int = 1):
 		"""
 		Get the file tree of the user (lists the folders and files the user has in Nextcloud Files)
+		Folders are always listed; files only if you have access to them.
 		:param path: the folder to list. Default = / (the user's root folder), so there is no need to ask the user for a path. Set it to list a specific folder, e.g. one the user named or one from an earlier listing. It is relative to the root folder, without a /userid/files prefix
 		:param include_metadata: include the etag, file/folder id, last modified times, etc. with the file/folder paths
 		:param depth: how many directory levels should be included in output. Default = 1 (only specified directory). Min depth = 1, max depth = 5.
@@ -189,12 +220,44 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 		files_handle = AsyncFilesAPI(nc._session)
 		fsnode_list = await files_handle.listdir(path, max(1, min(5, depth)))
-		if include_metadata:
-			return [format_fs_node(fsnode) for fsnode in fsnode_list]
-
-		return [fsnode.user_path for fsnode in fsnode_list]
+		# folder names are listed like boards or calendars, files only where the scope allows
+		files_in_scope = await filter_files_in_scope(nc, [n.user_path for n in fsnode_list if not n.is_dir])
+		hidden_folders = sorted({
+			'/' + n.user_path.rpartition('/')[0] for n in fsnode_list
+			if not n.is_dir and n.user_path not in files_in_scope
+		})
+		fsnode_list = [n for n in fsnode_list if n.is_dir or n.user_path in files_in_scope]
+		entries = [format_fs_node(fsnode) for fsnode in fsnode_list] if include_metadata else [fsnode.user_path for fsnode in fsnode_list]
+		if not hidden_folders:
+			return entries
+		# so the agent can ask for what it was not shown instead of taking the folders for empty
+		return {
+			'entries': entries,
+			'not_listed': 'Files in these folders are outside your scope and not listed: ' + ', '.join(hidden_folders)
+				+ '. If the user wants them, call request_access with app "files" and item "path:<folder>", or "path:<file>" for a single file.',
+		}
 
 	@tool
+	@unscoped
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def find_file_by_name(name: str):
+		"""
+		Find files and folders by name anywhere in the user's files, also outside the folders you have access to.
+		Use it to locate a file the user names, then read it, or ask for access to it if you have none.
+		:param name: a part of the file or folder name, case-insensitive
+		:return: the paths of at most 50 matches, nothing else about them
+		"""
+		name = name.strip()
+		if not name:
+			raise ValueError('Give a part of the name to look for')
+		matches = await AsyncFilesAPI(nc._session).find(['like', 'name', f'%{name}%'])
+		# % and _ in the name are wildcards to the search, so the name is matched once more as typed
+		wanted = name.casefold()
+		return [node.user_path for node in matches if wanted in node.name.casefold()][:50]
+
+	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_folder_tree(depth: int):
@@ -207,6 +270,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('GET', '/ocs/v2.php/apps/files/api/v1/folder-tree', params={'depth': depth}, response_type='json')
 
 	@tool
+	@scoped(_path_scope)
 	@impulse(ImpulseRadius.EXTERNAL)
 	# Whoever it reaches can read and copy it right away; revoking it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -227,6 +291,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return response
 
 	@tool
+	@scoped(_path_scope)
 	@impulse(path_radius)
 	@destructive_if(path_taken)
 	@reversibility(path_write_reversibility)
@@ -250,6 +315,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {"status": "success", "path": path}
 
 	@tool
+	@scoped(_path_scope)
 	@impulse(path_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -270,6 +336,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {"status": "success", "path": path}
 
 	@tool
+	@scoped(_transfer_scope)
 	@impulse(transfer_radius)
 	@destructive
 	@reversibility(destination_write_reversibility)
@@ -293,6 +360,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {"status": "success", "from": source_path, "to": destination_path}
 
 	@tool
+	@scoped(_transfer_scope)
 	@impulse(transfer_radius)
 	@destructive_if(destination_taken)
 	@reversibility(destination_write_reversibility)
@@ -316,6 +384,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {"status": "success", "from": source_path, "to": destination_path}
 
 	@tool
+	@scoped(_file_path_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_file_id_by_path(file_path: str) -> int:
@@ -327,6 +396,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await resolve_file_id_by_path(nc, file_path)
 
 	@tool
+	@scoped(_file_id_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_file_path_by_id(file_id: int) -> str:
@@ -374,6 +444,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return href
 
 	@tool
+	@scoped(_convert_scope)
 	@impulse(transfer_radius)
 	@reversibility(destination_write_reversibility)
 	@item_count(1)
@@ -422,6 +493,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		)
 
 	@tool
+	@scoped(_path_scope)
 	@impulse(path_radius)
 	@destructive
 	@reversibility(deletion_reversibility)
@@ -446,6 +518,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		get_file_content,
 		get_file_content_by_file_link,
 		get_file_tree,
+		find_file_by_name,
 		get_folder_tree,
 		get_file_id_by_path,
 		get_file_path_by_id,

@@ -17,6 +17,7 @@ from ex_app.lib.all_tools.lib.impulse import (
 	read_only,
 	reversibility,
 )
+from ex_app.lib.all_tools.lib.scope import file_path_item, scoped
 from ex_app.lib.all_tools.lib.users import display_name
 
 # Nextcloud Circles member type constants
@@ -38,6 +39,11 @@ def _validate_member_id(member_id: str) -> str:
 	if '/' in member_id or '\\' in member_id:
 		raise ValueError(f'Invalid member id: {member_id!r}')
 	return member_id
+
+
+def _shared_file_scope(path):
+	# sharing reaches the team, and it hands over the file
+	return [('circles', None), file_path_item(path)]
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -273,6 +279,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await count_shared_tree(nc, path, count_limit)
 
 	@tool
+	@scoped(_shared_file_scope)
 	@impulse(ImpulseRadius.GROUP)
 	# Whoever it reaches can read and copy it right away; revoking it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)

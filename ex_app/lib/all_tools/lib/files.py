@@ -141,11 +141,12 @@ def get_file_id_from_file_url(file_url: str) -> int:
 	raise Exception("Not a valid nextcloud file URL")
 
 
-async def get_file_id_by_path(nc: AsyncNextcloudApp, file_path: str) -> int:
+async def get_file_id_by_path(nc: AsyncNextcloudApp, file_path: str, *, try_decoded: bool = True) -> int:
 	"""Resolve a path in the current user's files to its numeric file ID.
 
 	The path is taken literally first. If no file has that name and the path holds
-	%-escapes (e.g. `my%20file.docx` copied from a URL), the decoded path is tried too.
+	%-escapes (e.g. `my%20file.docx` copied from a URL), the decoded path is tried too,
+	unless `try_decoded` is off.
 	"""
 	_reject_traversal(file_path)
 	user_id = await nc.user
@@ -153,7 +154,7 @@ async def get_file_id_by_path(nc: AsyncNextcloudApp, file_path: str) -> int:
 	if file_id is not None:
 		return file_id
 	decoded_path = unquote(file_path)
-	if decoded_path == file_path:
+	if not try_decoded or decoded_path == file_path:
 		raise Exception(f"File not found: {file_path}")
 	# Check again: `%2e%2e` decodes to `..`
 	_reject_traversal(decoded_path)

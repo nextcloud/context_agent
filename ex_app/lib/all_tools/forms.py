@@ -6,6 +6,11 @@ from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.audience import share_type_radius
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.scope import add_created_item, new_item_in, scoped, unscoped
+
+
+def _form_scope(form_id):
+	return 'forms', f'form:{int(form_id)}'
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -46,6 +51,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return 1 + len(submissions)
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_forms():
@@ -56,6 +62,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('GET', '/ocs/v2.php/apps/forms/api/v3/forms')
 
 	@tool
+	@scoped(_form_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_form_details(form_id: int):
@@ -67,6 +74,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await get_form(form_id)
 
 	@tool
+	@new_item_in('forms')
 	@impulse(ImpulseRadius.SELF)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -82,6 +90,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		# Create the form first
 		form = await nc.ocs('POST', '/ocs/v2.php/apps/forms/api/v3/forms')
 		form_id = form.get('id')
+		await add_created_item(nc, 'forms', f'form:{int(form_id)}')
 
 		# Then update it with the title and description
 		key_value_pairs = {
@@ -91,6 +100,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('PATCH', f'/ocs/v2.php/apps/forms/api/v3/forms/{form_id}', json={'keyValuePairs': key_value_pairs})
 
 	@tool
+	@scoped(_form_scope)
 	@impulse(form_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -127,6 +137,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return question
 
 	@tool
+	@scoped(_form_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def get_form_responses(form_id: int):
@@ -138,6 +149,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('GET', f'/ocs/v2.php/apps/forms/api/v3/forms/{form_id}/submissions')
 
 	@tool
+	@scoped(_form_scope)
 	@impulse(form_radius)
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -152,6 +164,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return await nc.ocs('DELETE', f'/ocs/v2.php/apps/forms/api/v3/forms/{form_id}')
 
 	@tool
+	@scoped(_form_scope)
 	@impulse(form_radius)
 	@reversibility(form_settings_reversibility)
 	@item_count(1)

@@ -15,12 +15,14 @@ from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 import xml.etree.ElementTree as ET
+from urllib.parse import unquote
 import vobject
 
 from ex_app.lib.all_tools.lib.audience import principal_radius
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone, weekday_date
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
+from ex_app.lib.all_tools.lib.scope import scoped, unscoped
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 from ex_app.lib.nc_clients import sync_client
 
@@ -130,6 +132,11 @@ def _when(start: date | datetime, end: date | datetime, tz) -> str:
 	return f"from {weekday_date(start)}, {_clock(start)} to {weekday_date(end)}, {_clock(end)} ({tz.zone})"
 
 
+def _all_calendars_scope():
+	# free and busy times are read from all calendars of the user
+	return 'calendar', None
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 	# Shared with all calendar tools of the user, and closed together with nc
 	ncSync = await sync_client(nc)
@@ -141,13 +148,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		'</d:propfind>'
 	)
 
-	async def calendar_radius(calendar_name):
-		"""Who can reach this calendar: is it shared out, or owned by somebody else?
-
-		Calendars are not private by default -- one can be shared with a user, a group
-		or a team, and one shared with the current user is owned by somebody who sees
-		everything put into it. Both are read off the calendar's DAV properties.
-		"""
+	async def find_calendars(calendar_name):
+		"""The DAV properties of the user's calendars with this name, which need not be unique"""
 		user_id = await nc.user
 		response = await nc_dav_request(
 			nc,
@@ -156,21 +158,43 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/xml; charset=utf-8", "Depth": "1"},
 			data=CALENDAR_PROPFIND,
 		)
-		for entry in ET.fromstring(response.text).findall('{DAV:}response'):
-			displayname = entry.find('.//{DAV:}displayname')
-			if displayname is None or displayname.text != calendar_name:
-				continue
-			radius = ImpulseRadius.SELF
-			owner = entry.find('.//{DAV:}owner/{DAV:}href')
-			if owner is not None and (owner.text or '').rstrip('/').rsplit('/', 1)[-1] != user_id:
-				# Somebody else owns it, so they see whatever we put in it.
-				radius = max(radius, ImpulseRadius.INDIVIDUALS)
-			# <oc:invite> holds one <oc:user> per sharee, each with the principal it
-			# was shared to; an <oc:organizer> sibling is the owner, not a sharee.
-			for sharee in entry.findall('.//{http://owncloud.org/ns}invite/{http://owncloud.org/ns}user/{DAV:}href'):
-				radius = max(radius, principal_radius(sharee.text))
-			return radius
-		raise ValueError(f'No calendar named {calendar_name!r}')
+		entries = [
+			entry for entry in ET.fromstring(response.text).findall('{DAV:}response')
+			if entry.findtext('.//{DAV:}displayname') == calendar_name
+		]
+		if not entries:
+			raise ValueError(f'No calendar named {calendar_name!r}')
+		return entries
+
+	async def calendar_scope(calendar_name=None):
+		"""A calendar is in scope by its URI; without a name all calendars are, so the whole app.
+		The tools take any one of several calendars with the same name, so all of them are needed."""
+		if not calendar_name:
+			return 'calendar', None
+		return [
+			('calendar', 'calendar:' + unquote(entry.findtext('{DAV:}href', '').rstrip('/').rsplit('/', 1)[-1]))
+			for entry in await find_calendars(calendar_name)
+		]
+
+	async def calendar_radius(calendar_name):
+		"""Who can reach this calendar: is it shared out, or owned by somebody else?
+
+		Calendars are not private by default -- one can be shared with a user, a group
+		or a team, and one shared with the current user is owned by somebody who sees
+		everything put into it. Both are read off the calendar's DAV properties.
+		"""
+		user_id = await nc.user
+		entry = (await find_calendars(calendar_name))[0]
+		radius = ImpulseRadius.SELF
+		owner = entry.find('.//{DAV:}owner/{DAV:}href')
+		if owner is not None and (owner.text or '').rstrip('/').rsplit('/', 1)[-1] != user_id:
+			# Somebody else owns it, so they see whatever we put in it.
+			radius = max(radius, ImpulseRadius.INDIVIDUALS)
+		# <oc:invite> holds one <oc:user> per sharee, each with the principal it
+		# was shared to; an <oc:organizer> sibling is the owner, not a sharee.
+		for sharee in entry.findall('.//{http://owncloud.org/ns}invite/{http://owncloud.org/ns}user/{DAV:}href'):
+			radius = max(radius, principal_radius(sharee.text))
+		return radius
 
 	async def event_radius(calendar_name, attendees=None):
 		"""An event reaches its attendees, plus whoever else can see the calendar."""
@@ -191,6 +215,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return ", ".join([cal.name for cal in calendars])
 
 	@tool
+	@unscoped
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_calendars():
@@ -288,6 +313,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return created + "."
 
 	@tool
+	@scoped(calendar_scope)
 	@impulse(event_radius)
 	@reversibility(event_reversibility)
 	@item_count(event_size)
@@ -405,6 +431,7 @@ END:VCALENDAR
 			}
 
 	@tool
+	@scoped(_all_calendars_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def find_free_time_slot_in_calendar(participants: list[str], slot_duration: Optional[float] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, timezone: Optional[str] = None):
@@ -459,6 +486,7 @@ END:VCALENDAR
 		return True
 
 	@tool
+	@scoped(calendar_scope)
 	@impulse(calendar_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -514,6 +542,7 @@ END:VCALENDAR
 		return tasks
 
 	@tool
+	@scoped(calendar_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def list_tasks(calendar_name: Optional[str] = None, filter_status: Optional[str] = None):
@@ -558,6 +587,7 @@ END:VCALENDAR
 		return False
 
 	@tool
+	@scoped(calendar_scope)
 	@impulse(calendar_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
@@ -616,6 +646,7 @@ END:VCALENDAR
 		return False
 
 	@tool
+	@scoped(calendar_scope)
 	@impulse(calendar_radius)
 	# Whatever it overwrites is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
@@ -658,6 +689,7 @@ END:VCALENDAR
 		return False
 
 	@tool
+	@scoped(calendar_scope)
 	@impulse(calendar_radius)
 	@destructive
 	# Deleted calendar objects go to the calendar trash bin first.

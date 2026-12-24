@@ -6,11 +6,17 @@ from nc_py_api import AsyncNextcloudApp
 from ex_app.lib.all_tools.lib.files import get_file_id_from_file_url
 from ex_app.lib.all_tools.lib.task_processing import run_task
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import file_id_item, scoped
+
+
+def _file_link_scope(file_url):
+	return file_id_item(get_file_id_from_file_url(file_url))
 
 
 async def get_tools(nc: AsyncNextcloudApp):
 
 	@tool
+	@scoped(_file_link_scope)
 	@impulse(ImpulseRadius.SELF)
 	@read_only
 	async def transcribe_file(file_url: str) -> str:

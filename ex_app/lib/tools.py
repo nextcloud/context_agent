@@ -10,6 +10,7 @@ from os.path import dirname
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.decorator import timed_memoize
+from ex_app.lib.all_tools.lib.scope import ScopeCheckError, add_scope_check, is_scope_supported, make_request_access_tool
 from ex_app.lib.all_tools.lib.impulse import (
 	DEFAULT_DESTRUCTIVE_THRESHOLD,
 	DEFAULT_IMPULSE_THRESHOLD,
@@ -90,6 +91,8 @@ async def get_confirmation_policy(nc: AsyncNextcloudApp) -> ConfirmationPolicy:
 
 # Key in a tool's metadata naming the module in all_tools it was loaded from
 TOOL_MODULE_METADATA_KEY = "tool_module"
+# The module named in the metadata of request_access, which is built in
+SCOPE_TOOL_MODULE = "agent_scope"
 
 
 @timed_memoize(1*60)
@@ -125,11 +128,23 @@ async def get_tools(nc: AsyncNextcloudApp):
 				for tool in imported_tools:
 					# Remember where each tool came from, so consumers can filter by it
 					tool.metadata = {**(tool.metadata or {}), TOOL_MODULE_METADATA_KEY: module_name}
+					add_scope_check(nc, tool, module_name)
 				tools.extend(imported_tools)
 			else:
 				print(f"{function_name} in {module_name} is not callable.")
 		else:
 			print(f"{function_name} not found in {module_name}.")
+
+	# not a module of its own: it must not depend on the tools the administrator enables
+	try:
+		scope_supported = await is_scope_supported(nc)
+	except ScopeCheckError:
+		# each call is checked again when it runs, so the agent may need to ask for access by then
+		scope_supported = True
+	if scope_supported:
+		request_access = make_request_access_tool(nc)
+		request_access.metadata = {**(request_access.metadata or {}), TOOL_MODULE_METADATA_KEY: SCOPE_TOOL_MODULE}
+		tools.append(request_access)
 
 	return tools
 

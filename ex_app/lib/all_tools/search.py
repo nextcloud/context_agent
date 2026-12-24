@@ -7,6 +7,7 @@ from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, impulse, read_only
+from ex_app.lib.all_tools.lib.scope import scoped, search_provider_item
 
 async def get_tools(nc: AsyncNextcloudApp):
     tools = []
@@ -27,7 +28,8 @@ async def get_tools(nc: AsyncNextcloudApp):
             f"Choose filters from {json.dumps(provider['filters'])}. (The 'person' filter, if available, takes a userID. Use find_person_in_users to obtain it.)"
             'For example: {"term": "hans", ...}\n'
         )
-        tools.append(tool(impulse(ImpulseRadius.SELF)(read_only(tool_func))))
+        scope = scoped(lambda provider_id=provider['id']: search_provider_item(provider_id))
+        tools.append(tool(scope(impulse(ImpulseRadius.SELF)(read_only(tool_func)))))
 
     return tools
 
