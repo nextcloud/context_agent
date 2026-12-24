@@ -11,7 +11,7 @@ the tools of a user for a while, and their closures keep the client they were bu
 with. So a client lives as long as its user is active instead. Everybody who needs
 one for a user gets the same one, so the cached tools always hold a client that is
 still open, and it is closed once nobody has used it for IDLE_TIMEOUT -- together
-with the tools cached for it.
+with the tools and everything else cached for it.
 
 A client fetches the capabilities of its user once, when it is created. So that they
 do not go stale for a user who never pauses for IDLE_TIMEOUT, a client is replaced
@@ -24,6 +24,7 @@ from contextlib import asynccontextmanager
 
 from nc_py_api import AsyncNextcloudApp, NextcloudApp
 
+from ex_app.lib.all_tools.lib.decorator import forget_user
 from ex_app.lib.logger import logger
 
 # How long a client may go unused before it is closed. Longer than the tool cache,
@@ -87,7 +88,7 @@ async def _acquire(key: str) -> _Entry:
 		# Nothing here awaits, so nobody can pick up the old client in between. It is
 		# closed once the requests that hold it are done.
 		_retired.append(_entries.pop(key))
-		_forget_tools(key)
+		forget_user(key)
 		entry = None
 	if entry is None:
 		async with _creating.setdefault(key, asyncio.Lock()):
@@ -139,13 +140,6 @@ def _new_sync_client(user_id: str) -> NextcloudApp:
 	return nc
 
 
-def _forget_tools(key: str):
-	# Imported here, as the tools import this module
-	from ex_app.lib.tools import get_tools
-
-	get_tools.forget(key)
-
-
 async def close_idle_clients(idle_timeout: float = IDLE_TIMEOUT, max_age: float = MAX_AGE):
 	"""Close the clients that nobody is using and that are due, and wait until they are closed.
 
@@ -167,12 +161,12 @@ def _start_closing_idle_clients(idle_timeout: float, max_age: float) -> asyncio.
 	]
 	closing = [entry for entry in _retired if entry.in_use == 0]
 	_retired[:] = [entry for entry in _retired if entry.in_use > 0]
-	# Nothing in this loop awaits, so nobody can pick up a client or cache tools for
-	# it between taking it out and dropping the tools that hold it.
+	# Nothing in this loop awaits, so nobody can pick up a client or cache anything
+	# for it between taking it out and dropping the caches that hold it.
 	for key in idle:
 		closing.append(_entries.pop(key))
 		_creating.pop(key, None)
-		_forget_tools(key)
+		forget_user(key)
 	if not closing:
 		return None
 	# These clients are in no list anymore, so nobody else would close them. Closing

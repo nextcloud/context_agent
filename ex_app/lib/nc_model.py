@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import asyncio
 import json
+import time
 import typing
 from collections.abc import AsyncIterator
 from typing import Optional, Any, Sequence, Union, Callable
 
-from niquests import ConnectionError, Timeout
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import BaseMessage, AIMessage, AIMessageChunk
@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field, ValidationError
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ex_app.lib.errors import UserFacingError
-from ex_app.lib.logger import log
+from ex_app.lib.logger import log, logger
+from ex_app.lib.transient import is_transient, retry_transient
 
 
 TEXT_CHAT_WITH_TOOLS = "core:text2text:chatwithtools"
@@ -173,10 +174,9 @@ class ChatWithNextcloud(BaseChatModel):
 
 		task_type = MULTIMODAL_CHAT_WITH_TOOLS if self.multimodal else TEXT_CHAT_WITH_TOOLS
 
-		i = 0
-		while i < 20:
-			try:
-				response = await nc.ocs(
+		try:
+			response = await retry_transient(
+				lambda: nc.ocs(
 					"POST",
 					"/ocs/v1.php/taskprocessing/schedule",
 					json={
@@ -185,20 +185,15 @@ class ChatWithNextcloud(BaseChatModel):
 						"input": task_input,
 						"preferStreaming": prefer_streaming,
 					},
-				)
-				break
-			except (
-					ConnectionError,
-					Timeout
-
-			) as e:
-				await log(nc, LogLvl.DEBUG, "Ignored error during task scheduling")
-				i += 1
-				await asyncio.sleep(1)
-				continue
-
-		if i >= 20:
-			raise Exception("Failed to schedule task")
+				),
+				"Scheduling a language model task",
+				# a request that timed out may have scheduled the task already
+				retry_timeouts=False,
+			)
+		except Exception as e:
+			if is_transient(e):
+				raise Exception("Failed to schedule task") from e
+			raise
 
 		try:
 			task = Response.model_validate(response).task
@@ -211,19 +206,14 @@ class ChatWithNextcloud(BaseChatModel):
 		nc = self.nc
 		try:
 			response = await nc.ocs("GET", f"/ocs/v1.php/taskprocessing/task/{task_id}")
-		except (
-				ConnectionError,
-				Timeout
-		) as e:
-			await log(nc, LogLvl.DEBUG, "Ignored error during task polling")
-			await asyncio.sleep(wait_time)
-			raise
-		except NextcloudException as e:
-			if e.status_code == 429:
-				await log(nc, LogLvl.INFO, "Rate limited during task polling, waiting 10s more")
-				await asyncio.sleep(10)
+		except Exception as e:
+			if is_transient(e):
+				# wait longer when rate limited
+				await asyncio.sleep(10 if getattr(e, 'status_code', None) == 429 else wait_time)
 				raise
-			raise Exception("Nextcloud error when polling task") from e
+			if isinstance(e, NextcloudException):
+				raise Exception("Nextcloud error when polling task") from e
+			raise
 
 		try:
 			task = Response.model_validate(response).task
@@ -346,22 +336,22 @@ class ChatWithNextcloud(BaseChatModel):
 		task_input = self._build_task_input(messages)
 		task = await self._schedule_task(task_input)
 
-		i = 0
 		wait_time = self.POLL_WAIT_TIME
-		# wait for TIMEOUT (one i ^= wait_time sec)
-		while task.status != "STATUS_SUCCESSFUL" and task.status != "STATUS_FAILED" and i < self.TIMEOUT / wait_time:
+		# a deadline, not a number of polls: a poll that times out takes much longer than wait_time
+		deadline = time.monotonic() + self.TIMEOUT
+		polls_failing = False
+		while task.status != "STATUS_SUCCESSFUL" and task.status != "STATUS_FAILED" and time.monotonic() < deadline:
 			await asyncio.sleep(wait_time)
-			i += 1
 			try:
 				task = await self._poll_task(task.id, wait_time)
-			except (ConnectionError, Timeout):
-				i += 1
+			except Exception as e:
+				if not is_transient(e):
+					raise
+				if not polls_failing:
+					logger.warning(f"Polling task {task.id} failed ({e}), retrying until it works again")
+				polls_failing = True
 				continue
-			except NextcloudException as e:
-				if e.status_code == 429:
-					i += 2
-					continue
-				raise
+			polls_failing = False
 
 		if task.status == "STATUS_FAILED":
 			raise task_failed_error(task)
@@ -387,22 +377,22 @@ class ChatWithNextcloud(BaseChatModel):
 		streamed_output = ''
 		streaming_supported = False
 		yielded_chunk = False
-		i = 0
 		wait_time = self.STREAMING_POLL_WAIT_TIME
+		deadline = time.monotonic() + self.TIMEOUT
+		polls_failing = False
 
-		while task.status not in ("STATUS_SUCCESSFUL", "STATUS_FAILED") and i < self.TIMEOUT / wait_time:
+		while task.status not in ("STATUS_SUCCESSFUL", "STATUS_FAILED") and time.monotonic() < deadline:
 			await asyncio.sleep(wait_time)
-			i += 1
 			try:
 				task = await self._poll_task(task.id, wait_time)
-			except (ConnectionError, Timeout):
-				i += 1
+			except Exception as e:
+				if not is_transient(e):
+					raise
+				if not polls_failing:
+					logger.warning(f"Polling task {task.id} failed ({e}), retrying until it works again")
+				polls_failing = True
 				continue
-			except NextcloudException as e:
-				if e.status_code == 429:
-					i += 10
-					continue
-				raise
+			polls_failing = False
 
 			current_output = self._task_output_text(task)
 			if task.status == "STATUS_RUNNING" and current_output is not None:

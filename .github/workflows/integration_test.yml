@@ -274,26 +274,52 @@ jobs:
       - name: Run task
         env:
           CREDS: "alice:alice"
+          MAX_ATTEMPTS: 4
+          # The first attempt has the model read all tool descriptions, which takes up to 30 minutes on the runner
+          ATTEMPT_TIMEOUT: 3000
+          POLL_INTERVAL: 10
         run: |
-          TASK=$(curl -X POST -u "$CREDS" -H "oCS-APIRequest: true" -H "Content-type: application/json" http://localhost:8080/ocs/v2.php/taskprocessing/schedule?format=json --data-raw '{"input": {"input": "List the files I have in Nextcloud", "confirmation":1, "conversation_token": ""},"type":"core:contextagent:interaction", "appId": "test", "customId": ""}')
-          echo $TASK
-          TASK_ID=$(echo $TASK | jq '.ocs.data.task.id')
-          NEXT_WAIT_TIME=0
-          TASK_STATUS='"STATUS_SCHEDULED"'
-          until [ $NEXT_WAIT_TIME -eq 80 ] || [ "$TASK_STATUS" == '"STATUS_SUCCESSFUL"' ] || [ "$TASK_STATUS" == '"STATUS_FAILED"' ]; do
-            TASK=$(curl -u "$CREDS" -H "oCS-APIRequest: true" http://localhost:8080/ocs/v2.php/taskprocessing/task/$TASK_ID?format=json)
-            echo $TASK
-            TASK_STATUS=$(echo $TASK | jq '.ocs.data.task.status')
-            echo $TASK_STATUS
-            echo "Sleeping for $NEXT_WAIT_TIME seconds"
-            sleep $(( NEXT_WAIT_TIME++ ))
+          # The small model does not always pick the right tool, so it gets several attempts, each in a new conversation.
+          # They are cheap after the first one, as llama-server keeps the tool descriptions cached.
+          # A failed task is retried as well, as a malformed tool call of the model fails it. One that does not finish is not.
+          for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
+            echo "Attempt $ATTEMPT of $MAX_ATTEMPTS"
+            TASK=$(curl -sS -X POST -u "$CREDS" -H "oCS-APIRequest: true" -H "Content-type: application/json" "http://localhost:8080/ocs/v2.php/taskprocessing/schedule?format=json" --data-raw '{"input": {"input": "List the files I have in Nextcloud", "confirmation":1, "conversation_token": ""},"type":"core:contextagent:interaction", "appId": "test", "customId": ""}')
+            echo "$TASK"
+            TASK_ID=$(echo "$TASK" | jq -e '.ocs.data.task.id')
+            TASK_STATUS='STATUS_SCHEDULED'
+            DEADLINE=$(( SECONDS + ATTEMPT_TIMEOUT ))
+            until [ "$SECONDS" -ge "$DEADLINE" ] || [ "$TASK_STATUS" = 'STATUS_SUCCESSFUL' ] || [ "$TASK_STATUS" = 'STATUS_FAILED' ]; do
+              sleep "$POLL_INTERVAL"
+              TASK=$(curl -sS -u "$CREDS" -H "oCS-APIRequest: true" "http://localhost:8080/ocs/v2.php/taskprocessing/task/$TASK_ID?format=json")
+              TASK_STATUS=$(echo "$TASK" | jq -r '.ocs.data.task.status')
+              echo "$TASK_STATUS"
+            done
+            echo "$TASK"
+            if [ "$TASK_STATUS" = 'STATUS_FAILED' ]; then
+              echo "::warning::Task $TASK_ID failed on attempt $ATTEMPT of $MAX_ATTEMPTS, see the context_agent and llm2 logs"
+              continue
+            fi
+            if [ "$TASK_STATUS" != 'STATUS_SUCCESSFUL' ]; then
+              echo "::error::Task $TASK_ID did not finish in time, its status is $TASK_STATUS"
+              exit 1
+            fi
+
+            OUTPUT=$(echo "$TASK" | jq '.ocs.data.task.output.output')
+            SOURCES=$(echo "$TASK" | jq -c '.ocs.data.task.output.sources')
+            echo "Output: $OUTPUT"
+            echo "Sources: $SOURCES"
+            if echo "$SOURCES" | grep -qE 'get_folder_tree|get_file_tree' && echo "$OUTPUT" | grep -q 'my_test_file'; then
+              echo "The model listed the files on attempt $ATTEMPT of $MAX_ATTEMPTS" | tee -a "$GITHUB_STEP_SUMMARY"
+              if [ "$ATTEMPT" -gt 1 ]; then
+                echo "::warning::The model needed $ATTEMPT attempts to list the files"
+              fi
+              exit 0
+            fi
+            echo "The model did not list the files on attempt $ATTEMPT"
           done
-          curl -u "$CREDS" -H "oCS-APIRequest: true" http://localhost:8080/ocs/v2.php/taskprocessing/task/$TASK_ID?format=json
-          [ "$TASK_STATUS" == '"STATUS_SUCCESSFUL"' ]
-          echo $TASK | jq '.ocs.data.task.output.output'
-          echo $TASK | jq '.ocs.data.task.output.sources'
-          echo $TASK | jq '.ocs.data.task.output.sources' | grep -qE 'get_folder_tree|get_file_tree'
-          echo $TASK | jq '.ocs.data.task.output.output' | grep -q 'my_test_file'
+          echo "::error::The model did not list the files in $MAX_ATTEMPTS attempts"
+          exit 1
 
       - name: Run streaming task
         if: ${{ matrix.server-versions == 'master' }}

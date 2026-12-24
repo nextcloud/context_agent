@@ -8,7 +8,7 @@ from typing import Optional
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
-from nc_py_api.talk import ConversationType, TalkMessage
+from nc_py_api.talk import Conversation, ConversationType, TalkMessage
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
@@ -149,15 +149,28 @@ async def _messages_between(
 	return messages, last_known
 
 
+# Variation selectors and the zero-width joiner, which a model often drops or adds when it repeats an emoji
+_INVISIBLE_IN_NAMES = str.maketrans('', '', '\ufe0e\ufe0f\u200d')
+
+
+def find_conversation(conversations: list[Conversation], name: str) -> Conversation:
+	"""The conversation with the given token or name, ignoring how emoji in the name are encoded."""
+	wanted = name.translate(_INVISIBLE_IN_NAMES)
+	for conversation in conversations:
+		if conversation.token == name or conversation.display_name.translate(_INVISIBLE_IN_NAMES) == wanted:
+			return conversation
+	raise ValueError(f'No conversation named "{name}". Call list_talk_conversations and pass the exact name or the token.')
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 
 	async def conversation_radius(conversation_name=None):
 		"""How far a conversation reaches: only the user, one person, its participants, or anyone with the link."""
 		if conversation_name is None:
 			return ImpulseRadius.EXTERNAL
-		conversations = await nc.talk.get_user_conversations()
-		conversation = {conv.display_name: conv for conv in conversations}.get(conversation_name)
-		if conversation is None:
+		try:
+			conversation = await _get_conversation(conversation_name)
+		except ValueError:
 			# The name does not resolve; the tool will fail on it, until then assume the worst.
 			return ImpulseRadius.EXTERNAL
 		if conversation.conversation_type == ConversationType.PUBLIC:
@@ -170,41 +183,51 @@ async def get_tools(nc: AsyncNextcloudApp):
 			return ImpulseRadius.INDIVIDUALS
 		return ImpulseRadius.GROUP
 
+	async def _get_conversation(conversation_name: str) -> Conversation:
+		return find_conversation(await nc.talk.get_user_conversations(), conversation_name)
+
 	async def _get_token(conversation_name: str) -> str:
-		conversations = await nc.talk.get_user_conversations()
-		conv_map = {conv.display_name: conv for conv in conversations}
-		return conv_map[conversation_name].token
+		return (await _get_conversation(conversation_name)).token
 
 	async def _get_poll(token: str, poll_id: int) -> dict:
 		return await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/poll/{token}/{poll_id}')
 
+	async def conversation_label(conversation_name):
+		"""Name the conversation as Talk holds it, also when the model passed its token."""
+		return {'conversation': (await _get_conversation(conversation_name)).display_name}
+
+	async def shared_file_label(conversation_name, file_path):
+		return {'file': file_path, **await conversation_label(conversation_name)}
+
 	async def message_label(conversation_name, message_id):
 		"""Name the message by what Talk holds under this id, not by what the model says it is."""
-		token = await _get_token(conversation_name)
+		conversation = await _get_conversation(conversation_name)
 		# Talk has no endpoint for one message alone; its context with limit 0 is just that message.
-		context = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{token}/{message_id}/context', params={'limit': 0})
+		context = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/{message_id}/context', params={'limit': 0})
 		message = next((m for m in context if m.get('id') == int(message_id)), None)
 		if message is None:
 			raise ValueError(f'Message {message_id} is not in conversation "{conversation_name}"')
 		# The label is cut to a short line where it is shown, so the whole text can go.
 		text = resolve_mentions(message.get('message', ''), message.get('messageParameters'))
-		return {'message': text, 'author': message.get('actorDisplayName'), 'conversation': conversation_name}
+		return {'message': text, 'author': message.get('actorDisplayName'), 'conversation': conversation.display_name}
 
 	async def poll_label(conversation_name, poll_id):
 		"""Name the poll by its question as Talk holds it under this id."""
-		poll = await _get_poll(await _get_token(conversation_name), poll_id)
-		return {'poll': poll.get('question'), 'conversation': conversation_name}
+		conversation = await _get_conversation(conversation_name)
+		poll = await _get_poll(conversation.token, poll_id)
+		return {'poll': poll.get('question'), 'conversation': conversation.display_name}
 
 	async def poll_vote_label(conversation_name, poll_id, option_ids):
 		"""Name the poll and the options voted for: the call names them only by their index."""
-		poll = await _get_poll(await _get_token(conversation_name), poll_id)
+		conversation = await _get_conversation(conversation_name)
+		poll = await _get_poll(conversation.token, poll_id)
 		options = poll.get('options') or []
 		# Hooks see the arguments before they are validated, so one option can come as a bare index.
 		indices = option_ids if isinstance(option_ids, list) else [option_ids]
 		if not indices or any(not 0 <= int(i) < len(options) for i in indices):
 			raise ValueError(f'Poll {poll_id} has no option {option_ids!r}')
 		chosen = [str(options[int(i)]) for i in indices]
-		return {'poll': poll.get('question'), 'options': chosen, 'conversation': conversation_name}
+		return {'poll': poll.get('question'), 'options': chosen, 'conversation': conversation.display_name}
 
 	# --- Conversations & Messages (enhanced existing tools) ---
 
@@ -214,7 +237,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def list_talk_conversations():
 		"""
 		List all conversations of the current user in the Nextcloud Talk app.
-		Returns conversation names and tokens. The token is needed for other Talk tools.
+		Returns conversation names and tokens. Other Talk tools take the name or the token.
 		:return: list of conversations with name, token, type (one-to-one, group, public, note-to-self, changelog, former one-to-one), unread message count, and last activity (user's timezone)
 		"""
 		conversations = await nc.talk.get_user_conversations()
@@ -248,16 +271,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_display(highlight=('message',))
+	@confirmation_display(labels=conversation_label, highlight=('message',))
 	async def send_message_to_conversation(conversation_name: str, message: str):
 		"""
 		Send a message to a conversation in the Nextcloud Talk app
 		:param message: The message to send
-		:param conversation_name: The name of the conversation to send a message to (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation to send a message to (obtainable via list_talk_conversations)
 		:return: success confirmation
 		"""
-		conversations = await nc.talk.get_user_conversations()
-		conversation = {conv.display_name: conv for conv in conversations}[conversation_name]
+		conversation = await _get_conversation(conversation_name)
 		message_with_ai_note = f"{message}\n\nThis message was sent by Nextcloud AI Assistant."
 		await nc.talk.send_message(message_with_ai_note, conversation)
 		return "Message sent successfully."
@@ -275,7 +297,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		List messages of a conversation in the Nextcloud Talk app, newest first.
 		In a group or public conversation, "you" in a message means the user only when mentions_you or reply_to_you is true.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param n_messages: The number of messages to receive (at most 200)
 		:param since: Optional ISO datetime; only list messages sent after it.
 			Without a UTC offset it is read in the user's timezone.
@@ -296,8 +318,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			With since, before or before_id, also truncated: true if more messages may match than were returned,
 			and next_before_id: if truncated, the before_id to pass for the older ones.
 		"""
-		conversations = await nc.talk.get_user_conversations()
-		conversation = {conv.display_name: conv for conv in conversations}[conversation_name]
+		conversation = await _get_conversation(conversation_name)
 		user_id = await nc.user
 		tz_name = await user_timezone_async(nc)
 		tz = profile_timezone(tz_name) or pytz.utc
@@ -355,7 +376,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def add_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Add an emoji reaction to a message in a Talk conversation
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param message_id: The id of the message to react to (obtainable via list_messages_in_conversation)
 		:param reaction: The reaction emoji (e.g. "\U0001f44d", "❤️", "\U0001f389")
 		:return: all reactions on the message grouped by emoji
@@ -375,7 +396,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Remove an emoji reaction from a message in a Talk conversation.
 		Only your own reactions can be removed.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param message_id: The id of the message (obtainable via list_messages_in_conversation)
 		:param reaction: The reaction emoji to remove
 		:return: remaining reactions on the message grouped by emoji
@@ -391,7 +412,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def list_reactions(conversation_name: str, message_id: int, reaction: Optional[str] = None):
 		"""
 		List all reactions on a message in a Talk conversation
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param message_id: The id of the message (obtainable via list_messages_in_conversation)
 		:param reaction: Optional emoji to filter for a specific reaction
 		:return: reactions grouped by emoji, each containing a list of actors who reacted
@@ -413,7 +434,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Send a message as a reply to another message in a Talk conversation.
 		The reply will be visually linked to the original message.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param message_id: The id of the message to reply to (must have is_replyable=true, obtainable via list_messages_in_conversation)
 		:param message: The reply text
 		:param silent: If true, no chat notifications will be sent (default false)
@@ -433,10 +454,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=conversation_label, highlight=('question', 'options'))
 	async def create_poll(conversation_name: str, question: str, options: list[str], result_mode: int = 0, max_votes: int = 0):
 		"""
 		Create a poll in a Talk conversation
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param question: The poll question
 		:param options: List of voting options (e.g. ["Yes", "No", "Maybe"])
 		:param result_mode: 0 = public (results visible immediately), 1 = hidden (results shown only after closing). Default 0.
@@ -457,7 +479,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def get_poll(conversation_name: str, poll_id: int):
 		"""
 		Get the current state and results of a poll
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param poll_id: The id of the poll (obtainable from create_poll, or as the id of an objects entry of type talk-poll in list_messages_in_conversation)
 		:return: poll data including question, options (0-based, e.g. [0] refers to the first option, [2] refers to the third option, etc.), votes, status, and who voted
 		"""
@@ -473,7 +495,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Vote on a poll in a Talk conversation.
 		Voting replaces any previous votes by the current user.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param poll_id: The id of the poll
 		:param option_ids: List of option indices to vote for (0-based, e.g. [0] to vote for the first option, [0, 2] to vote for first and third)
 		:return: updated poll data with vote counts and own votes
@@ -492,7 +514,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Close a poll so no more votes can be cast. Only the poll creator or a moderator can close a poll.
 		Once closed, full results become visible to all participants.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param poll_id: The id of the poll to close
 		:return: final poll data with complete vote counts and details
 		"""
@@ -509,11 +531,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(shared_tree_count)
+	@confirmation_display(labels=shared_file_label, highlight=('caption',))
 	async def share_file_to_conversation(conversation_name: str, file_path: str, caption: Optional[str] = None):
 		"""
 		Share a file from Nextcloud Files into a Talk conversation.
 		The file will appear as a rich message in the chat.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param file_path: Path to the file in the user's Nextcloud files (e.g. "/Documents/report.pdf")
 		:param caption: Optional caption text to display with the shared file
 		:return: the created share
@@ -538,7 +561,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		For a grouped overview across all types, use list_shared_items_overview instead.
 		Note: polls have their own dedicated tools (get_poll, vote_on_poll); for polls the
 		dedicated tools are usually more direct than listing them through this one.
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param object_type: The kind of shared item to list. One of "file", "media",
 			"audio", "voice", "poll", "location", "deckcard", "recording", "o-talk", "other".
 		:param limit: Maximum number of results (default 100, max 200)
@@ -556,7 +579,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def list_shared_items_overview(conversation_name: str, limit: int = 7):
 		"""
 		Get an overview of all types of shared items in a Talk conversation (files, media, polls, etc.)
-		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:param limit: Maximum items per category (default 7)
 		:return: shared items grouped by type (audio, file, media, poll, etc.)
 		"""
