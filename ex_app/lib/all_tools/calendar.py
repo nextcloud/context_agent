@@ -10,7 +10,7 @@ from typing import Optional
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
 import pytz
-from icalendar import Event as ICalendarEvent, vCalAddress, vRecur, vText
+from icalendar import Calendar as ICalCalendar, Event as ICalendarEvent, vCalAddress, vRecur, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -109,6 +109,30 @@ def _recurrence_until(value: date | datetime, timed: bool, tz) -> date | datetim
 		# a bare date: the event may still take place on that day
 		moment = tz.localize(datetime(value.year, value.month, value.day, 23, 59, 59))
 	return moment.astimezone(pytz.UTC)
+
+
+def _matching_vtodos(ical_data: str, task_uid: str):
+	"""(parsed calendar, VTODO components carrying task_uid), or None.
+
+	A recurring task stores one master VTODO (with the RRULE) plus one
+	exception VTODO per moved occurrence, all sharing the UID. Parse with
+	icalendar: ics.Calendar.todos keeps a single todo per UID, so writing it
+	back would drop the master and silently un-recur the task.
+	"""
+	parsed_cal = ICalCalendar.from_ical(ical_data)
+	matches = [
+		component
+		for component in parsed_cal.walk('VTODO')
+		if str(component.get('uid', '')) == task_uid
+	]
+	return (parsed_cal, matches) if matches else None
+
+
+def _set_property(component, name: str, value) -> None:
+	"""Replace a single-valued property (or set it when absent)."""
+	if name in component:
+		del component[name]
+	component.add(name, value)
 
 
 def _clock(moment: datetime) -> str:
@@ -537,21 +561,21 @@ END:VCALENDAR
 
 		todos = calendar.todos()
 		for todo in todos:
-			# Parse the todo data using ics library
 			try:
-				ical_data = todo.data
-				parsed_cal = Calendar(ical_data)
+				found = _matching_vtodos(todo.data, task_uid)
+				if found is None:
+					continue
+				parsed_cal, components = found
+				# every component of the UID completes: the master closes the
+				# series and a moved occurrence is done too
+				for component in components:
+					_set_property(component, 'status', 'COMPLETED')
+					_set_property(component, 'completed', datetime.now(timezone.utc))
 
-				for ics_todo in parsed_cal.todos:
-					if ics_todo.uid == task_uid:
-						# Mark as completed
-						ics_todo.status = 'COMPLETED'
-						ics_todo.completed = datetime.now(timezone.utc)
-
-						# Serialize and save
-						todo.data = str(parsed_cal)
-						todo.save()
-						return True
+				# Serialize and save
+				todo.data = parsed_cal.to_ical().decode()
+				todo.save()
+				return True
 			except:
 				continue
 
@@ -580,36 +604,38 @@ END:VCALENDAR
 
 		todos = calendar.todos()
 		for todo in todos:
-			# Parse the todo data using ics library
 			try:
-				ical_data = todo.data
-				parsed_cal = Calendar(ical_data)
+				found = _matching_vtodos(todo.data, task_uid)
+				if found is None:
+					continue
+				parsed_cal, components = found
+				# the update applies to every component of the UID: shared
+				# fields stay consistent across the series, and exception
+				# VTODOs keep their RECURRENCE-ID anchoring
+				for component in components:
+					# Update fields if provided
+					if title:
+						_set_property(component, 'summary', title)
+					if description:
+						_set_property(component, 'description', description)
+					if priority is not None:
+						_set_property(component, 'priority', priority)
+					if due_date:
+						parsed_date = datetime.strptime(due_date, "%Y-%m-%d")
+						if due_time:
+							parsed_time = datetime.strptime(due_time, "%I:%M %p").time()
+							due_datetime = datetime.combine(parsed_date, parsed_time)
+						else:
+							due_datetime = parsed_date
 
-				for ics_todo in parsed_cal.todos:
-					if ics_todo.uid == task_uid:
-						# Update fields if provided
-						if title:
-							ics_todo.name = title
-						if description:
-							ics_todo.description = description
-						if priority is not None:
-							ics_todo.priority = priority
-						if due_date:
-							parsed_date = datetime.strptime(due_date, "%Y-%m-%d")
-							if due_time:
-								parsed_time = datetime.strptime(due_time, "%I:%M %p").time()
-								due_datetime = datetime.combine(parsed_date, parsed_time)
-							else:
-								due_datetime = parsed_date
+						due_datetime = tz.localize(due_datetime)
 
-							due_datetime = tz.localize(due_datetime)
+						_set_property(component, 'due', due_datetime)
 
-							ics_todo.due = due_datetime
-
-						# Serialize and save
-						todo.data = str(parsed_cal)
-						todo.save()
-						return True
+				# Serialize and save
+				todo.data = parsed_cal.to_ical().decode()
+				todo.save()
+				return True
 			except:
 				continue
 
