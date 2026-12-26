@@ -47,9 +47,11 @@ class _FakeTodo:
 	def __init__(self, data):
 		self.data = data
 		self.saved = []
+		self.save_kwargs = {}
 
-	def save(self):
+	def save(self, **kwargs):
 		self.saved.append(self.data)
+		self.save_kwargs = kwargs
 
 	def delete(self):
 		self.deleted = True
@@ -137,6 +139,34 @@ def test_update_task_due_date_rewrites_the_due_but_keeps_the_series():
 	assert 'RECURRENCE-ID' in written
 	assert written.count('BEGIN:VTODO') == 2
 	assert written.count('DUE') == 2
+	# the save writes the full series, not a single merged occurrence
+	assert todo.save_kwargs.get('only_this_recurrence') is False
+
+
+def test_update_task_due_date_shifts_exceptions_by_the_master_delta():
+	# master moves from Fri Dec 4 10:00 to Dec 20 00:00 local: +15 days 14 hours.
+	# The exception's own deadline keeps that offset instead of inheriting the
+	# master's exact date, and the DUE-anchored recurrence id moves along.
+	todo = _FakeTodo(SERIES_ICS)
+	assert _update_task(_FakeCalendar([todo]), "series-1", due_date="2026-12-20") is True
+	written = todo.saved[0]
+	assert 'DUE;TZID=Europe/Berlin:20261220T000000' in written
+	assert 'DUE;TZID=Europe/Berlin:20261228T000000' in written
+	assert 'RECURRENCE-ID;TZID=Europe/Berlin:20261227T000000' in written
+
+
+def test_update_task_due_date_keeps_recurrence_ids_of_dtstart_anchored_series():
+	# with DTSTART present the generated occurrences do not move with DUE,
+	# so recurrence ids must stay at their original times
+	anchored = SERIES_ICS.replace(
+		'RRULE:FREQ=WEEKLY',
+		'DTSTART;TZID=Europe/Berlin:20261204T100000\r\nRRULE:FREQ=WEEKLY',
+	)
+	todo = _FakeTodo(anchored)
+	assert _update_task(_FakeCalendar([todo]), "series-1", due_date="2026-12-20") is True
+	written = todo.saved[0]
+	assert 'RECURRENCE-ID;TZID=Europe/Berlin:20261211T100000' in written
+	assert 'DUE;TZID=Europe/Berlin:20261228T000000' in written
 
 
 def test_complete_task_marks_every_component_and_keeps_the_series():

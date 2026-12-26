@@ -572,9 +572,11 @@ END:VCALENDAR
 					_set_property(component, 'status', 'COMPLETED')
 					_set_property(component, 'completed', datetime.now(timezone.utc))
 
-				# Serialize and save
+				# Serialize and save: the data holds the full series, writing a
+				# single recurrence would make the client library fetch and merge
+				# instead of storing the resource as-is
 				todo.data = parsed_cal.to_ical().decode()
-				todo.save()
+				todo.save(only_this_recurrence=False)
 				return True
 			except:
 				continue
@@ -612,6 +614,13 @@ END:VCALENDAR
 				# the update applies to every component of the UID: shared
 				# fields stay consistent across the series, and exception
 				# VTODOs keep their RECURRENCE-ID anchoring
+				# The master carries the series schedule: it takes the new
+				# absolute deadline. Exceptions record deliberately moved
+				# occurrences, so they shift by the same delta instead of
+				# inheriting the master's exact date.
+				master = next((c for c in components if c.get('recurrence-id') is None), None)
+				due_delta = None
+
 				for component in components:
 					# Update fields if provided
 					if title:
@@ -630,11 +639,31 @@ END:VCALENDAR
 
 						due_datetime = tz.localize(due_datetime)
 
-						_set_property(component, 'due', due_datetime)
+						if due_delta is None and master is not None and 'due' in master:
+							old_master_due = master.decoded('due')
+							if isinstance(old_master_due, datetime):
+								ref = old_master_due if old_master_due.tzinfo else tz.localize(old_master_due)
+							else:
+								ref = tz.localize(datetime.combine(old_master_due, datetime.min.time()))
+							# immutable once computed: stamping the master must not move the reference
+							due_delta = due_datetime - ref
 
-				# Serialize and save
+						is_exception = component.get('recurrence-id') is not None
+						if is_exception and due_delta is not None and 'due' in component:
+							_set_property(component, 'due', component.decoded('due') + due_delta)
+							# a series anchored on DUE rather than DTSTART moves its
+							# generated occurrences with the master: the recurrence
+							# ids shift along or they stop matching any occurrence
+							if master is not None and 'dtstart' not in master:
+								_set_property(component, 'recurrence-id', component.decoded('recurrence-id') + due_delta)
+						else:
+							_set_property(component, 'due', due_datetime)
+
+				# Serialize and save: the data holds the full series, writing a
+				# single recurrence would make the client library fetch and merge
+				# instead of storing the resource as-is
 				todo.data = parsed_cal.to_ical().decode()
-				todo.save()
+				todo.save(only_this_recurrence=False)
 				return True
 			except:
 				continue
