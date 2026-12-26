@@ -620,6 +620,16 @@ END:VCALENDAR
 				# inheriting the master's exact date.
 				master = next((c for c in components if c.get('recurrence-id') is None), None)
 				due_delta = None
+				# BY* constraints pin the generated occurrences to absolute
+				# calendar positions: a series anchored on its deadline does not
+				# follow the master when the deadline moves, so moved occurrences
+				# keep both their dates and their recurrence ids.
+				rrule = master.decoded('rrule') if master is not None and 'rrule' in master else {}
+				series_pinned = (
+					master is not None
+					and 'dtstart' not in master
+					and any(key in rrule for key in ('BYDAY', 'BYMONTHDAY', 'BYYEARDAY', 'BYWEEKNO'))
+				)
 
 				for component in components:
 					# Update fields if provided
@@ -649,7 +659,12 @@ END:VCALENDAR
 							due_delta = due_datetime - ref
 
 						is_exception = component.get('recurrence-id') is not None
-						if is_exception and due_delta is not None and 'due' in component:
+						if is_exception and series_pinned:
+							# the occurrences of a pinned series stay where the rule
+							# puts them: the moved occurrence keeps its dates and
+							# its recurrence id, only the master takes the new deadline
+							pass
+						elif is_exception and due_delta is not None and 'due' in component:
 							_set_property(component, 'due', component.decoded('due') + due_delta)
 							# a series anchored on DUE rather than DTSTART moves its
 							# generated occurrences with the master: the recurrence

@@ -169,6 +169,20 @@ def test_update_task_due_date_keeps_recurrence_ids_of_dtstart_anchored_series():
 	assert 'DUE;TZID=Europe/Berlin:20261228T000000' in written
 
 
+def test_update_task_due_date_does_not_detach_exceptions_of_fixed_weekday_series():
+	# BYDAY=FR pins the generated occurrences to Fridays: moving the master
+	# deadline to a Saturday cannot move the series, so the moved occurrence
+	# keeps its Friday recurrence id and its own deadline instead of being
+	# shifted onto a weekday the rule never generates.
+	pinned = SERIES_ICS.replace('RRULE:FREQ=WEEKLY', 'RRULE:FREQ=WEEKLY;BYDAY=FR')
+	todo = _FakeTodo(pinned)
+	assert _update_task(_FakeCalendar([todo]), "series-1", due_date="2026-12-05") is True
+	written = todo.saved[0]
+	assert 'DUE;TZID=Europe/Berlin:20261205T000000' in written
+	assert 'RECURRENCE-ID;TZID=Europe/Berlin:20261211T100000' in written
+	assert 'DUE;TZID=Europe/Berlin:20261212T100000' in written
+
+
 def test_complete_task_marks_every_component_and_keeps_the_series():
 	todo = _FakeTodo(SERIES_ICS)
 	assert _complete_task(_FakeCalendar([todo]), "series-1") is True
