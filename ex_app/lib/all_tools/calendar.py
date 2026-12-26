@@ -10,7 +10,7 @@ from typing import Optional
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
 import pytz
-from icalendar import Event as ICalendarEvent, vCalAddress, vRecur, vText
+from icalendar import Calendar as ICal, Event as ICalendarEvent, vCalAddress, vDDDTypes, vRecur, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -128,6 +128,91 @@ def _when(start: date | datetime, end: date | datetime, tz) -> str:
 	if start.date() == end.date():
 		return f"on {weekday_date(start)}, {_clock(start)} to {_clock(end)} ({tz.zone})"
 	return f"from {weekday_date(start)}, {_clock(start)} to {weekday_date(end)}, {_clock(end)} ({tz.zone})"
+
+
+def _allday_task_date_props(ical_data: str) -> set:
+	"""(uid, recurrence-id, property name) triples carrying a plain DATE in the raw calendar data.
+
+	Parsing the component keeps folded lines, lowercase names and extension
+	parameters visible, which a text scan would miss. A recurring task's master
+	and its exceptions share the UID, so RECURRENCE-ID is part of the key — an
+	all-day master must not mark a timed exception's properties as dates.
+	"""
+	try:
+		parsed = ICal.from_ical(ical_data)
+	except Exception:
+		return set()
+	props = set()
+	for todo in parsed.walk("VTODO"):
+		uid = str(todo.get("UID", ""))
+		rid = str(todo.decoded("RECURRENCE-ID")) if "RECURRENCE-ID" in todo else ""
+		for name in ("DUE", "DTSTART"):
+			if name in todo:
+				decoded = todo.decoded(name)
+				if isinstance(decoded, date) and not isinstance(decoded, datetime):
+					props.add((uid, rid, name))
+	return props
+
+
+def _restore_allday_date_props(ical_data: str, serialized: str, keep_due_datetime: bool = False, due_as_date: Optional[date] = None, due_instant: Optional[datetime] = None, local_tz=None) -> str:
+	"""Put back the VALUE=DATE tag that the ics round-trip drops.
+
+	A DATE-typed DUE/DTSTART comes back as a midnight-UTC datetime, which turns an
+	all-day task into a timed one and can shift the day in non-UTC zones. The
+	rewrite goes through the parsed component so only the component's own
+	properties change, never description text that happens to contain a
+	serialized date.
+
+	CalDAV rejects a DATE and DATE-TIME mix on one task: a member that is a real
+	datetime after the edit (like a newly set timed due) keeps the whole task
+	timed instead of having its date-only sibling restored. Those former dates
+	are re-pinned to midnight in the task's zone: the UTC instant the serializer
+	produced lands on the previous local day west of Greenwich.
+	"""
+	wanted = _allday_task_date_props(ical_data)
+	if not wanted and due_as_date is None:
+		return serialized
+	try:
+		parsed = ICal.from_ical(serialized)
+	except Exception:
+		return serialized
+	changed = False
+	for todo in parsed.walk("VTODO"):
+		uid = str(todo.get("UID", ""))
+		rid = str(todo.decoded("RECURRENCE-ID")) if "RECURRENCE-ID" in todo else ""
+		names = [name for name in ("DUE", "DTSTART") if name in todo]
+		candidates = [
+			name for name in names
+			if (uid, rid, name) in wanted and isinstance(todo.decoded(name), datetime)
+		]
+		if keep_due_datetime:
+			candidates = [name for name in candidates if name != "DUE"]
+		# A day-level due set by the caller stays a DATE even when the original
+		# task had no such property to restore from. The component ics edited —
+		# the master or a recurrence exception sharing its UID — is the one
+		# whose serialized due instant equals the value just assigned.
+		force_due = (
+			due_as_date is not None and "DUE" in names
+			and isinstance(todo.decoded("DUE"), datetime)
+			and due_instant is not None and todo.decoded("DUE") == due_instant
+		)
+		if force_due and "DUE" not in candidates:
+			candidates.append("DUE")
+		# a real timed member keeps the task timed; restoring the rest to dates
+		# would mix the value types CalDAV rejects
+		if any(isinstance(todo.decoded(name), datetime) and name not in candidates for name in names):
+			if local_tz is not None:
+				for name in candidates:
+					day = due_as_date if name == "DUE" and force_due else todo.decoded(name).date()
+					midnight = local_tz.localize(datetime.combine(day, datetime.min.time()))
+					todo[name] = vDDDTypes(midnight.astimezone(timezone.utc))
+					changed = True
+			continue
+		for name in candidates:
+			day = due_as_date if name == "DUE" and force_due else todo.decoded(name).date()
+			todo[name] = vDDDTypes(day)
+			changed = True
+	return parsed.to_ical().decode("utf-8") if changed else serialized
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -549,7 +634,7 @@ END:VCALENDAR
 						ics_todo.completed = datetime.now(timezone.utc)
 
 						# Serialize and save
-						todo.data = str(parsed_cal)
+						todo.data = _restore_allday_date_props(ical_data, str(parsed_cal))
 						todo.save()
 						return True
 			except:
@@ -607,7 +692,14 @@ END:VCALENDAR
 							ics_todo.due = due_datetime
 
 						# Serialize and save
-						todo.data = str(parsed_cal)
+						todo.data = _restore_allday_date_props(
+							ical_data,
+							str(parsed_cal),
+							keep_due_datetime=bool(due_date and due_time),
+							due_as_date=parsed_date.date() if due_date and not due_time else None,
+							due_instant=due_datetime if due_date else None,
+							local_tz=tz,
+						)
 						todo.save()
 						return True
 			except:
