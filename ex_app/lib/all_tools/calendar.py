@@ -10,7 +10,7 @@ from typing import Optional
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
 import pytz
-from icalendar import Event as ICalendarEvent, vCalAddress, vRecur, vText
+from icalendar import Calendar as ICalCalendar, Event as ICalendarEvent, vCalAddress, vRecur, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -109,6 +109,63 @@ def _recurrence_until(value: date | datetime, timed: bool, tz) -> date | datetim
 		# a bare date: the event may still take place on that day
 		moment = tz.localize(datetime(value.year, value.month, value.day, 23, 59, 59))
 	return moment.astimezone(pytz.UTC)
+
+
+def _matching_vtodos(ical_data: str, task_uid: str):
+	"""(parsed calendar, VTODO components carrying task_uid), or None.
+
+	A recurring task stores one master VTODO (with the RRULE) plus one
+	exception VTODO per moved occurrence, all sharing the UID. Parse with
+	icalendar: ics.Calendar.todos keeps a single todo per UID, so writing it
+	back would drop the master and silently un-recur the task.
+	"""
+	parsed_cal = ICalCalendar.from_ical(ical_data)
+	matches = [
+		component
+		for component in parsed_cal.walk('VTODO')
+		if str(component.get('uid', '')) == task_uid
+	]
+	return (parsed_cal, matches) if matches else None
+
+
+def _set_property(component, name: str, value) -> None:
+	"""Replace a single-valued property (or set it when absent)."""
+	if name in component:
+		del component[name]
+	component.add(name, value)
+
+
+def _shift_temporal(component, name: str, delta) -> None:
+	"""Shift a temporal property by a delta, keeping parameters such as
+	RANGE=THISANDFUTURE that a delete-and-re-add would drop."""
+	if name not in component:
+		return
+	extra = {key: val for key, val in component[name].params.items() if key not in ('VALUE', 'TZID')}
+	value = component.decoded(name) + delta
+	del component[name]
+	component.add(name, value)
+	for key, val in extra.items():
+		component[name].params[key] = val
+
+
+def _series_time(value, tz) -> datetime:
+	"""A recurrence value (date or datetime, naive or aware) as an aware
+	datetime in the series timezone, comparable with generated positions."""
+	if not isinstance(value, datetime):
+		value = datetime.combine(value, datetime.min.time())
+	if value.tzinfo is None:
+		return tz.localize(value)
+	return value.astimezone(tz)
+
+
+def _series_positions(rrule_str: str, anchor: datetime, low: datetime, high: datetime):
+	"""Positions the series rule generates within [low, high] — the positions
+	the recurrence id of an exception can attach to. Empty when the rule
+	cannot be expanded (the caller then leaves ids untouched)."""
+	try:
+		return rrulestr(rrule_str, dtstart=anchor).between(low, high, inc=True)
+	except (ValueError, TypeError):
+		return []
 
 
 def _clock(moment: datetime) -> str:
@@ -537,21 +594,23 @@ END:VCALENDAR
 
 		todos = calendar.todos()
 		for todo in todos:
-			# Parse the todo data using ics library
 			try:
-				ical_data = todo.data
-				parsed_cal = Calendar(ical_data)
+				found = _matching_vtodos(todo.data, task_uid)
+				if found is None:
+					continue
+				parsed_cal, components = found
+				# every component of the UID completes: the master closes the
+				# series and a moved occurrence is done too
+				for component in components:
+					_set_property(component, 'status', 'COMPLETED')
+					_set_property(component, 'completed', datetime.now(timezone.utc))
 
-				for ics_todo in parsed_cal.todos:
-					if ics_todo.uid == task_uid:
-						# Mark as completed
-						ics_todo.status = 'COMPLETED'
-						ics_todo.completed = datetime.now(timezone.utc)
-
-						# Serialize and save
-						todo.data = str(parsed_cal)
-						todo.save()
-						return True
+				# Serialize and save: the data holds the full series, writing a
+				# single recurrence would make the client library fetch and merge
+				# instead of storing the resource as-is
+				todo.data = parsed_cal.to_ical().decode()
+				todo.save(only_this_recurrence=False)
+				return True
 			except:
 				continue
 
@@ -580,36 +639,94 @@ END:VCALENDAR
 
 		todos = calendar.todos()
 		for todo in todos:
-			# Parse the todo data using ics library
 			try:
-				ical_data = todo.data
-				parsed_cal = Calendar(ical_data)
+				found = _matching_vtodos(todo.data, task_uid)
+				if found is None:
+					continue
+				parsed_cal, components = found
+				# the update applies to every component of the UID: shared
+				# fields stay consistent across the series, and exception
+				# VTODOs keep their RECURRENCE-ID anchoring
+				# The master carries the series schedule: it takes the new
+				# absolute deadline. Exceptions record deliberately moved
+				# occurrences, so they shift along when their target occurrence
+				# still exists in the moved series instead of inheriting the
+				# master's exact date.
+				master = next((c for c in components if c.get('recurrence-id') is None), None)
+				due_delta = None
+				# a series anchored on DUE rather than DTSTART regenerates its
+				# occurrences from the master's deadline: moving the deadline moves
+				# the positions exceptions can attach to
+				rrule_str = None
+				if master is not None and 'dtstart' not in master and 'rrule' in master:
+					try:
+						rrule_str = master['rrule'].to_ical().decode()
+					except (AttributeError, UnicodeDecodeError):
+						rrule_str = None
 
-				for ics_todo in parsed_cal.todos:
-					if ics_todo.uid == task_uid:
-						# Update fields if provided
-						if title:
-							ics_todo.name = title
-						if description:
-							ics_todo.description = description
-						if priority is not None:
-							ics_todo.priority = priority
-						if due_date:
-							parsed_date = datetime.strptime(due_date, "%Y-%m-%d")
-							if due_time:
-								parsed_time = datetime.strptime(due_time, "%I:%M %p").time()
-								due_datetime = datetime.combine(parsed_date, parsed_time)
+				for component in components:
+					# Update fields if provided
+					if title:
+						_set_property(component, 'summary', title)
+					if description:
+						_set_property(component, 'description', description)
+					if priority is not None:
+						_set_property(component, 'priority', priority)
+					if due_date:
+						parsed_date = datetime.strptime(due_date, "%Y-%m-%d")
+						if due_time:
+							parsed_time = datetime.strptime(due_time, "%I:%M %p").time()
+							due_datetime = datetime.combine(parsed_date, parsed_time)
+						else:
+							due_datetime = parsed_date
+
+						due_datetime = tz.localize(due_datetime)
+
+						if due_delta is None and master is not None and 'due' in master:
+							old_master_due = master.decoded('due')
+							if isinstance(old_master_due, datetime):
+								ref = old_master_due if old_master_due.tzinfo else tz.localize(old_master_due)
 							else:
-								due_datetime = parsed_date
+								ref = tz.localize(datetime.combine(old_master_due, datetime.min.time()))
+							# immutable once computed: stamping the master must not move the reference
+							due_delta = due_datetime - ref
 
-							due_datetime = tz.localize(due_datetime)
+						is_exception = component.get('recurrence-id') is not None
+						if is_exception and due_delta is not None and 'due' in component:
+							if master is not None and 'dtstart' not in master:
+								# occurrences of a DUE-anchored series move with the master,
+								# so the recurrence id must follow onto a position the rule
+								# still generates: shift when the shifted id matches one, keep
+								# the original when it does, and keep it too when neither
+								# matches — the occurrence left the series either way and the
+								# original id loses less information
+								rid = component.decoded('recurrence-id')
+								positions = []
+								if rrule_str is not None:
+									rid_t = _series_time(rid, tz)
+									shifted_t = rid_t + due_delta
+									low = min(rid_t, shifted_t) - timedelta(days=1)
+									high = max(rid_t, shifted_t) + timedelta(days=1)
+									positions = _series_positions(rrule_str, due_datetime, low, high)
+								if any(p == shifted_t for p in positions):
+									_shift_temporal(component, 'due', due_delta)
+									_shift_temporal(component, 'recurrence-id', due_delta)
+								elif any(p == _series_time(rid, tz) for p in positions):
+									# the occurrence did not move: keep the user's dates as they are
+									pass
+							else:
+								# occurrences of a DTSTART-anchored series do not move with the
+								# deadline: the recurrence id stays, the moved deadline follows
+								_set_property(component, 'due', component.decoded('due') + due_delta)
+						else:
+							_set_property(component, 'due', due_datetime)
 
-							ics_todo.due = due_datetime
-
-						# Serialize and save
-						todo.data = str(parsed_cal)
-						todo.save()
-						return True
+				# Serialize and save: the data holds the full series, writing a
+				# single recurrence would make the client library fetch and merge
+				# instead of storing the resource as-is
+				todo.data = parsed_cal.to_ical().decode()
+				todo.save(only_this_recurrence=False)
+				return True
 			except:
 				continue
 
