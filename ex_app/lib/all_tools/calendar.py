@@ -135,6 +135,39 @@ def _set_property(component, name: str, value) -> None:
 	component.add(name, value)
 
 
+def _shift_temporal(component, name: str, delta) -> None:
+	"""Shift a temporal property by a delta, keeping parameters such as
+	RANGE=THISANDFUTURE that a delete-and-re-add would drop."""
+	if name not in component:
+		return
+	extra = {key: val for key, val in component[name].params.items() if key not in ('VALUE', 'TZID')}
+	value = component.decoded(name) + delta
+	del component[name]
+	component.add(name, value)
+	for key, val in extra.items():
+		component[name].params[key] = val
+
+
+def _series_time(value, tz) -> datetime:
+	"""A recurrence value (date or datetime, naive or aware) as an aware
+	datetime in the series timezone, comparable with generated positions."""
+	if not isinstance(value, datetime):
+		value = datetime.combine(value, datetime.min.time())
+	if value.tzinfo is None:
+		return tz.localize(value)
+	return value.astimezone(tz)
+
+
+def _series_positions(rrule_str: str, anchor: datetime, low: datetime, high: datetime):
+	"""Positions the series rule generates within [low, high] — the positions
+	the recurrence id of an exception can attach to. Empty when the rule
+	cannot be expanded (the caller then leaves ids untouched)."""
+	try:
+		return rrulestr(rrule_str, dtstart=anchor).between(low, high, inc=True)
+	except (ValueError, TypeError):
+		return []
+
+
 def _clock(moment: datetime) -> str:
 	"""3:00 PM, the form schedule_event takes times in, independent of the server's locale"""
 	return f"{moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
@@ -616,20 +649,20 @@ END:VCALENDAR
 				# VTODOs keep their RECURRENCE-ID anchoring
 				# The master carries the series schedule: it takes the new
 				# absolute deadline. Exceptions record deliberately moved
-				# occurrences, so they shift by the same delta instead of
-				# inheriting the master's exact date.
+				# occurrences, so they shift along when their target occurrence
+				# still exists in the moved series instead of inheriting the
+				# master's exact date.
 				master = next((c for c in components if c.get('recurrence-id') is None), None)
 				due_delta = None
-				# BY* constraints pin the generated occurrences to absolute
-				# calendar positions: a series anchored on its deadline does not
-				# follow the master when the deadline moves, so moved occurrences
-				# keep both their dates and their recurrence ids.
-				rrule = master.decoded('rrule') if master is not None and 'rrule' in master else {}
-				series_pinned = (
-					master is not None
-					and 'dtstart' not in master
-					and any(key in rrule for key in ('BYDAY', 'BYMONTHDAY', 'BYYEARDAY', 'BYWEEKNO'))
-				)
+				# a series anchored on DUE rather than DTSTART regenerates its
+				# occurrences from the master's deadline: moving the deadline moves
+				# the positions exceptions can attach to
+				rrule_str = None
+				if master is not None and 'dtstart' not in master and 'rrule' in master:
+					try:
+						rrule_str = master['rrule'].to_ical().decode()
+					except (AttributeError, UnicodeDecodeError):
+						rrule_str = None
 
 				for component in components:
 					# Update fields if provided
@@ -659,18 +692,32 @@ END:VCALENDAR
 							due_delta = due_datetime - ref
 
 						is_exception = component.get('recurrence-id') is not None
-						if is_exception and series_pinned:
-							# the occurrences of a pinned series stay where the rule
-							# puts them: the moved occurrence keeps its dates and
-							# its recurrence id, only the master takes the new deadline
-							pass
-						elif is_exception and due_delta is not None and 'due' in component:
-							_set_property(component, 'due', component.decoded('due') + due_delta)
-							# a series anchored on DUE rather than DTSTART moves its
-							# generated occurrences with the master: the recurrence
-							# ids shift along or they stop matching any occurrence
+						if is_exception and due_delta is not None and 'due' in component:
 							if master is not None and 'dtstart' not in master:
-								_set_property(component, 'recurrence-id', component.decoded('recurrence-id') + due_delta)
+								# occurrences of a DUE-anchored series move with the master,
+								# so the recurrence id must follow onto a position the rule
+								# still generates: shift when the shifted id matches one, keep
+								# the original when it does, and keep it too when neither
+								# matches — the occurrence left the series either way and the
+								# original id loses less information
+								rid = component.decoded('recurrence-id')
+								positions = []
+								if rrule_str is not None:
+									rid_t = _series_time(rid, tz)
+									shifted_t = rid_t + due_delta
+									low = min(rid_t, shifted_t) - timedelta(days=1)
+									high = max(rid_t, shifted_t) + timedelta(days=1)
+									positions = _series_positions(rrule_str, due_datetime, low, high)
+								if any(p == shifted_t for p in positions):
+									_shift_temporal(component, 'due', due_delta)
+									_shift_temporal(component, 'recurrence-id', due_delta)
+								elif any(p == _series_time(rid, tz) for p in positions):
+									# the occurrence did not move: keep the user's dates as they are
+									pass
+							else:
+								# occurrences of a DTSTART-anchored series do not move with the
+								# deadline: the recurrence id stays, the moved deadline follows
+								_set_property(component, 'due', component.decoded('due') + due_delta)
 						else:
 							_set_property(component, 'due', due_datetime)
 

@@ -183,6 +183,32 @@ def test_update_task_due_date_does_not_detach_exceptions_of_fixed_weekday_series
 	assert 'DUE;TZID=Europe/Berlin:20261212T100000' in written
 
 
+def test_update_task_due_date_shifts_pinned_exceptions_when_the_delta_is_aligned():
+	# moving the master deadline by exactly two weeks keeps the Friday series
+	# coherent: the shifted recurrence id lands on a generated Friday, so the
+	# moved occurrence follows instead of keeping an id no occurrence matches
+	pinned = SERIES_ICS.replace('RRULE:FREQ=WEEKLY', 'RRULE:FREQ=WEEKLY;BYDAY=FR')
+	todo = _FakeTodo(pinned)
+	assert _update_task(_FakeCalendar([todo]), "series-1", due_date="2026-12-18") is True
+	written = todo.saved[0]
+	assert 'RECURRENCE-ID;TZID=Europe/Berlin:20261225T000000' in written
+	assert 'DUE;TZID=Europe/Berlin:20261226T000000' in written
+
+
+def test_update_task_due_date_keeps_recurrence_id_params_when_shifting():
+	# RANGE=THISANDFUTURE modifies every later occurrence: shifting the
+	# recurrence id must not silently degrade it to a single-occurrence override
+	ranged = SERIES_ICS.replace(
+		'RECURRENCE-ID;TZID=Europe/Berlin:20261211T100000',
+		'RECURRENCE-ID;TZID=Europe/Berlin;RANGE=THISANDFUTURE:20261211T100000',
+	)
+	todo = _FakeTodo(ranged)
+	assert _update_task(_FakeCalendar([todo]), "series-1", due_date="2026-12-20") is True
+	written = todo.saved[0]
+	assert 'RANGE=THISANDFUTURE' in written
+	assert 'RECURRENCE-ID' in written and '20261227T000000' in written
+
+
 def test_complete_task_marks_every_component_and_keeps_the_series():
 	todo = _FakeTodo(SERIES_ICS)
 	assert _complete_task(_FakeCalendar([todo]), "series-1") is True
