@@ -8,6 +8,7 @@ from typing import Optional
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
+from nc_py_api._exceptions import NextcloudExceptionNotFound
 from nc_py_api.talk import Conversation, ConversationType, TalkMessage
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
@@ -100,6 +101,32 @@ def shared_objects(message_parameters) -> list:
 
 def is_user(actor_type, actor_id, user_id: str) -> bool:
 	return actor_type == 'users' and actor_id == user_id
+
+
+def thread_summary(info: dict, user_id: str, tz) -> dict:
+	"""One entry of Talk's recent threads: the thread, who started it with what, and the latest reply."""
+	thread = info.get('thread') or {}
+	first = info.get('first') or {}
+	last = info.get('last') or {}
+	summary = {
+		'thread_id': thread.get('id'),
+		'title': thread.get('title'),
+		'replies': thread.get('numReplies', 0),
+		'last_activity': datetime.fromtimestamp(thread.get('lastActivity', 0), tz).isoformat(timespec='minutes'),
+		# The first message can be gone (deleted or expired); the thread stays
+		'started_by': first.get('actorDisplayName'),
+		'started_by_you': is_user(first.get('actorType'), first.get('actorId'), user_id),
+		'first_message': resolve_mentions(first.get('message', ''), first.get('messageParameters')) if first else None,
+	}
+	# Without replies Talk gives the first message as the last one too, or nothing
+	if summary['replies'] and last and last.get('id') != thread.get('id'):
+		summary['last_reply'] = {
+			'actor': last.get('actorDisplayName'),
+			'by_you': is_user(last.get('actorType'), last.get('actorId'), user_id),
+			'message': resolve_mentions(last.get('message', ''), last.get('messageParameters')),
+			'sent_at': datetime.fromtimestamp(last.get('timestamp', 0), tz).isoformat(timespec='minutes'),
+		}
+	return summary
 
 
 async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, int | None]:
@@ -366,6 +393,37 @@ async def get_tools(nc: AsyncNextcloudApp):
 				result['next_before_id'] = next_before_id
 		return json.dumps(result)
 
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def list_threads(conversation_name: str, limit: int = 25):
+		"""
+		List the threads of a conversation in the Nextcloud Talk app, the most recently active first.
+		A thread is a titled side discussion that starts from one message; its replies do not show in the main chat.
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
+		:param limit: The number of threads to return (at most 50)
+		:return: the conversation name, the user's id (you_are), and threads, each with:
+			thread_id; title; replies: the number of replies;
+			last_activity in the user's timezone;
+			started_by, started_by_you, and first_message: the message the thread started from (null if it was deleted);
+			last_reply: actor, by_you, message and sent_at of the newest reply, left out when there are no replies.
+		"""
+		conversation = await _get_conversation(conversation_name)
+		user_id = await nc.user
+		tz = profile_timezone(await user_timezone_async(nc)) or pytz.utc
+		try:
+			threads = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/threads/recent', params={
+				'limit': min(max(limit, 1), 50),
+			})
+		except NextcloudExceptionNotFound as e:
+			# Talk before 22 has no threads, so the route itself is missing
+			raise ValueError('This Talk version does not support threads.') from e
+		return json.dumps({
+			'conversation': conversation.display_name,
+			'you_are': user_id,
+			'threads': [thread_summary(t, user_id, tz) for t in threads],
+		})
+
 	# --- Reactions ---
 
 	@tool
@@ -593,6 +651,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		create_public_conversation,
 		send_message_to_conversation,
 		list_messages_in_conversation,
+		list_threads,
 		add_reaction,
 		remove_reaction,
 		list_reactions,
