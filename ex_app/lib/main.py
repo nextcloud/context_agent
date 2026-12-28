@@ -166,7 +166,9 @@ SETTINGS = SettingsForm(
             description=_(
                 "Before Context Agent carries out an action it works out its impulse radius: who gains"
                 " access to the item the action touches. Actions that reach at least this far have to be"
-                " confirmed by the user, everything below is carried out right away."
+                " confirmed by the user, everything below is carried out right away. This and the other"
+                " confirmation settings only apply to the chat in Assistant. MCP clients that use Context"
+                " Agent decide on their own whether to ask."
             ),
             type=SettingsFieldType.RADIO,
             default=DEFAULT_IMPULSE_THRESHOLD.name.lower(),
