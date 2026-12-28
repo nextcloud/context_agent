@@ -300,7 +300,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		List the participants of a conversation in the Nextcloud Talk app: who is in it, their role, whether they are in the call, and their user status.
 		Groups and teams added as a whole appear as one participant with actor_type groups or circles.
 		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
-		:return: list of participants, those in the call first, then those online, with name, actor_type (users, groups, circles, guests, emails, federated_users, phones, bots), actor_id, role (owner, moderator, user, guest, user joined by public link, guest moderator), in_call, and status and status_message when set
+		:return: list of participants, those in the call first, then those online, with name, actor_type (users, groups, circles, guests, emails, federated_users, phones, bots), actor_id, role (owner, moderator, user, guest, user joined by public link, guest moderator), in_call (can stay true for up to about two minutes after someone drops out),
+			and status and status_message when Talk provides them (not in conversations of 1000 or more participants, or without the user status app)
 		"""
 		token = await _get_token(conversation_name)
 		participants = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v4/room/{token}/participants', params={
