@@ -430,8 +430,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 				'limit': min(max(limit, 1), 50),
 			})
 		except NextcloudExceptionNotFound as e:
-			# Talk before 22 has no threads, so the route itself is missing
-			raise ValueError('This Talk version does not support threads.') from e
+			# The route is missing in Talk before 22, also on the remote server of a federated conversation.
+			# Talk also answers 404 when the user is no longer a participant.
+			raise ValueError(
+				'Talk could not list threads for this conversation; its server may not support threads,'
+				' or you are no longer a participant.'
+			) from e
 		return json.dumps({
 			'conversation': conversation.display_name,
 			'you_are': user_id,

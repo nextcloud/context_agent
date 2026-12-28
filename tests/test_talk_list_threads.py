@@ -192,11 +192,11 @@ def test_no_threads():
 	assert result['threads'] == []
 
 
-def test_talk_without_threads_gives_a_clear_error():
+def test_missing_threads_route_gives_a_clear_error():
 	try:
 		_run(_FakeAsyncNc(missing_route=True))
 	except ValueError as e:
-		assert 'does not support threads' in str(e), e
+		assert 'may not support threads' in str(e), e
 	else:
 		raise AssertionError('expected a ValueError when Talk has no threads route')
 
