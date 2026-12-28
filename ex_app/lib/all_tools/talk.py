@@ -47,6 +47,44 @@ TALK_PAGE_SIZE = 200
 MAX_HISTORY_PAGES = 25
 
 
+# Talk's participantType, named the way the moderation UI names them
+PARTICIPANT_ROLES = {
+	1: 'owner',
+	2: 'moderator',
+	3: 'user',
+	4: 'guest',
+	5: 'user joined by public link',
+	6: 'guest moderator',
+}
+
+
+def participant_summary(participant: dict) -> dict:
+	"""The fields of a Talk participant the model acts on; Talk sends some thirty."""
+	summary = {
+		'name': participant.get('displayName'),
+		# users, groups, circles, guests, emails, federated_users, phones, bots
+		'actor_type': participant.get('actorType'),
+		'actor_id': participant.get('actorId'),
+		'role': PARTICIPANT_ROLES.get(participant.get('participantType'), 'unknown'),
+		# inCall is a bit field of call flags; 0 means not in the call
+		'in_call': bool(participant.get('inCall')),
+	}
+	if participant.get('status'):
+		summary['status'] = participant['status']
+	if participant.get('statusMessage'):
+		summary['status_message'] = participant['statusMessage']
+	return summary
+
+
+def participant_order(summary: dict) -> tuple[bool, bool]:
+	"""In the call first, then online, then everyone else.
+
+	A long list is shortened in its middle before the model sees it, so in a large conversation
+	the participants the user most likely asks about must come first to survive that.
+	"""
+	return not summary['in_call'], summary.get('status') != 'online'
+
+
 def type_name(conversation_type: ConversationType) -> str:
 	# nc_py_api rejects unknown room types when reading conversation_type; the test checks every member is named.
 	return TYPE_NAMES[conversation_type]
@@ -253,6 +291,23 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'unread_messages': conv.unread_messages_count,
 			'last_activity': datetime.fromtimestamp(conv.last_activity, tz).isoformat(timespec='minutes'),
 		} for conv in conversations])
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def list_participants(conversation_name: str):
+		"""
+		List the participants of a conversation in the Nextcloud Talk app: who is in it, their role, whether they are in the call, and their user status.
+		Groups and teams added as a whole appear as one participant with actor_type groups or circles.
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
+		:return: list of participants, those in the call first, then those online, with name, actor_type (users, groups, circles, guests, emails, federated_users, phones, bots), actor_id, role (owner, moderator, user, guest, user joined by public link, guest moderator), in_call, and status and status_message when set
+		"""
+		token = await _get_token(conversation_name)
+		participants = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v4/room/{token}/participants', params={
+			'includeStatus': 'true',
+		})
+		# sorted is stable: within each group Talk's own order is kept
+		return json.dumps(sorted((participant_summary(p) for p in participants), key=participant_order))
 
 	@tool
 	@impulse(ImpulseRadius.EXTERNAL)
@@ -590,6 +645,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 	return [
 		list_talk_conversations,
+		list_participants,
 		create_public_conversation,
 		send_message_to_conversation,
 		list_messages_in_conversation,
