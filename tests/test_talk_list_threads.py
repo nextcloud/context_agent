@@ -60,7 +60,7 @@ RECENT = [
 		'last': _message(83, 'me', 'Me', 'Here are the first drafts', REPLIED_AT - 3600),
 	},
 	{
-		# The message the thread started from was deleted
+		# The message the thread started from has expired: Talk sends none
 		'thread': {'id': 70, 'roomToken': TOKEN, 'lastMessageId': 72, 'numReplies': 2, 'lastActivity': REPLIED_AT - 7200, 'title': 'Old topic'},
 		'attendee': {'notificationLevel': 0},
 		'first': None,
@@ -145,10 +145,35 @@ def test_thread_without_replies_has_no_last_reply():
 	assert 'last_reply' not in thread, thread
 
 
-def test_thread_whose_first_message_was_deleted():
+def test_thread_whose_first_message_has_expired():
 	thread = _run()[0]['threads'][2]
 	assert (thread['started_by'], thread['started_by_you'], thread['first_message']) == (None, False, None)
 	assert thread['last_reply']['actor'] == 'Bob'
+
+
+def _deleted(message):
+	# How Talk sends a deleted message: same id and author, a notice as text, deleted: true
+	return {**message, 'message': 'Message deleted by {actor}', 'messageType': 'comment_deleted', 'deleted': True,
+		'messageParameters': {'actor': {'type': 'user', 'id': 'carol', 'name': 'Carol'}}}
+
+
+def test_deleted_first_message_has_no_text_but_keeps_its_author():
+	deleted = [{**RECENT[0], 'first': _deleted(RECENT[0]['first'])}]
+	thread = _run(_FakeAsyncNc(threads=deleted))[0]['threads'][0]
+	assert thread['first_message'] is None, thread
+	# The author is who wrote it, not Carol who deleted it
+	assert thread['started_by'] == 'Test User'
+	assert thread['last_reply']['message'] == 'Good to know!'
+	assert 'deleted' not in thread['last_reply']
+
+
+def test_deleted_last_reply_is_marked_without_the_notice():
+	deleted = [{**RECENT[0], 'last': _deleted(RECENT[0]['last'])}]
+	thread = _run(_FakeAsyncNc(threads=deleted))[0]['threads'][0]
+	assert thread['last_reply'] == {
+		'actor': 'Me', 'by_you': True, 'message': None, 'sent_at': '2026-12-28T11:15+01:00', 'deleted': True,
+	}, thread
+	assert thread['first_message'] == 'Here is the list for @Alice'
 
 
 def test_times_in_utc_without_a_profile_timezone():

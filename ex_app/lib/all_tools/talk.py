@@ -103,6 +103,17 @@ def is_user(actor_type, actor_id, user_id: str) -> bool:
 	return actor_type == 'users' and actor_id == user_id
 
 
+def message_text(message: dict) -> str | None:
+	"""The text as the user sees it, or None for a deleted message.
+
+	Talk keeps a deleted message under its author, with deleted: true and a notice like
+	"Message deleted by author" as its text, which is not something anyone wrote.
+	"""
+	if message.get('deleted'):
+		return None
+	return resolve_mentions(message.get('message', ''), message.get('messageParameters'))
+
+
 def thread_summary(info: dict, user_id: str, tz) -> dict:
 	"""One entry of Talk's recent threads: the thread, who started it with what, and the latest reply."""
 	thread = info.get('thread') or {}
@@ -113,19 +124,21 @@ def thread_summary(info: dict, user_id: str, tz) -> dict:
 		'title': thread.get('title'),
 		'replies': thread.get('numReplies', 0),
 		'last_activity': datetime.fromtimestamp(thread.get('lastActivity', 0), tz).isoformat(timespec='minutes'),
-		# The first message can be gone (deleted or expired); the thread stays
+		# Talk sends no first message once it has expired; a deleted one keeps its author
 		'started_by': first.get('actorDisplayName'),
 		'started_by_you': is_user(first.get('actorType'), first.get('actorId'), user_id),
-		'first_message': resolve_mentions(first.get('message', ''), first.get('messageParameters')) if first else None,
+		'first_message': message_text(first) if first else None,
 	}
 	# Without replies Talk gives the first message as the last one too, or nothing
 	if summary['replies'] and last and last.get('id') != thread.get('id'):
 		summary['last_reply'] = {
 			'actor': last.get('actorDisplayName'),
 			'by_you': is_user(last.get('actorType'), last.get('actorId'), user_id),
-			'message': resolve_mentions(last.get('message', ''), last.get('messageParameters')),
+			'message': message_text(last),
 			'sent_at': datetime.fromtimestamp(last.get('timestamp', 0), tz).isoformat(timespec='minutes'),
 		}
+		if last.get('deleted'):
+			summary['last_reply']['deleted'] = True
 	return summary
 
 
@@ -405,8 +418,9 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:return: the conversation name, the user's id (you_are), and threads, each with:
 			thread_id; title; replies: the number of replies;
 			last_activity in the user's timezone;
-			started_by, started_by_you, and first_message: the message the thread started from (null if it was deleted);
-			last_reply: actor, by_you, message and sent_at of the newest reply, left out when there are no replies.
+			started_by, started_by_you, and first_message: the message the thread started from (null if it was deleted or has expired);
+			last_reply: actor, by_you, message and sent_at of the newest reply, left out when there are no replies;
+			if that reply was deleted, its message is null and deleted is true.
 		"""
 		conversation = await _get_conversation(conversation_name)
 		user_id = await nc.user
