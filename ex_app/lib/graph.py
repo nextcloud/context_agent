@@ -16,17 +16,11 @@ from niquests import ConnectionError as RequestConnectionError, Timeout
 from typing_extensions import TypedDict, Annotated, NotRequired
 
 from ex_app.lib.all_tools.lib.impulse import (
-	ALLOWED_CALL,
 	CallClassification,
 	ConfirmationPolicy,
-	classify_destructive,
-	classify_item_count,
-	classify_reversibility,
-	classify_tool_call,
+	classify_call,
 	describe_tool_call,
 	highlighted_arguments,
-	is_always_allowed,
-	is_always_confirmed,
 )
 
 # The two tool nodes hold the same tools; only one of them is interrupted before.
@@ -327,11 +321,7 @@ async def get_graph(
 	workflow.set_entry_point("agent")
 
 	async def classify_one(tool_call) -> CallClassification | None:
-		"""Classify a single pending call, or None if there is nothing to classify.
-
-		The hooks may hit the network, so run them against each other rather than
-		one after the other.
-		"""
+		"""Classify a single pending call, or None if there is nothing to classify."""
 		tool = tools_by_name.get(tool_call["name"])
 		if tool is None:
 			# The model named a tool that does not exist. Neither node can run it --
@@ -340,19 +330,7 @@ async def get_graph(
 			# Asking the user to confirm it would be asking about something that
 			# cannot happen, so it is left out of the reckoning entirely.
 			return None
-		if is_always_allowed(tool):
-			return ALLOWED_CALL
-		call_args = tool_call.get("args") or {}
-		failed: set[str] = set()
-		radius, destroys, reversibility, item_count = await asyncio.gather(
-			classify_tool_call(tool, call_args, failed=failed),
-			classify_destructive(tool, call_args, failed=failed),
-			classify_reversibility(tool, call_args, failed=failed),
-			classify_item_count(tool, call_args, policy.count_limit, failed=failed),
-		)
-		return CallClassification(
-			radius, destroys, reversibility, item_count, is_always_confirmed(tool), unchecked=frozenset(failed),
-		)
+		return await classify_call(tool, tool_call.get("args") or {}, policy.count_limit)
 
 	async def classify_pending_calls(state: AgentState) -> list[CallClassification]:
 		"""What the hooks make of each pending tool call.

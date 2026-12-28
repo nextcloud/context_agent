@@ -630,14 +630,14 @@ async def describe_tool_call(tool, tool_args: dict) -> dict[str, str | list[str]
 	for name, value in label.items():
 		if name not in LABEL_FIELDS:
 			continue
-		value = [_clean_label(item) for item in value] if isinstance(value, (list, tuple)) else _clean_label(value)
+		value = [clean_label(item) for item in value] if isinstance(value, (list, tuple)) else clean_label(value)
 		value = [item for item in value if item] if isinstance(value, list) else value
 		if value:
 			labels[name] = value
 	return labels or None
 
 
-def _clean_label(value) -> str:
+def clean_label(value) -> str:
 	"""One line of visible text, no longer than :data:`LABEL_MAX_LENGTH`."""
 	if value is None:
 		return ''
@@ -783,6 +783,26 @@ class CallClassification:
 
 # What an always allowed call is recorded as; its hooks are never run.
 ALLOWED_CALL = CallClassification(ImpulseRadius.SELF, False, Reversibility.REVERSIBLE, 0, allowed=True)
+
+
+async def classify_call(tool, tool_args: dict, count_limit: int) -> CallClassification:
+	"""Everything the hooks of a tool say about one call of it.
+
+	The hooks may hit the network, so run them against each other rather than one
+	after the other.
+	"""
+	if is_always_allowed(tool):
+		return ALLOWED_CALL
+	failed: set[str] = set()
+	radius, destroys, reversibility, item_count = await asyncio.gather(
+		classify_tool_call(tool, tool_args, failed=failed),
+		classify_destructive(tool, tool_args, failed=failed),
+		classify_reversibility(tool, tool_args, failed=failed),
+		classify_item_count(tool, tool_args, count_limit, failed=failed),
+	)
+	return CallClassification(
+		radius, destroys, reversibility, item_count, is_always_confirmed(tool), unchecked=frozenset(failed),
+	)
 
 
 @dataclass(frozen=True)

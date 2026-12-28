@@ -13,6 +13,7 @@ from fastmcp.tools import FunctionTool, Tool
 from langchain_core.tools.base import _get_runnable_config_param
 from mcp import types as mt
 from ex_app.lib.all_tools.lib.impulse import StaticClassification, static_classification
+from ex_app.lib.mcp_notice import prepare_notice, send_notice
 from ex_app.lib.nc_clients import user_client
 from ex_app.lib.tools import TOOL_MODULE_METADATA_KEY, get_tools
 import requests
@@ -192,11 +193,17 @@ def mcp_tool(tool, tool_name: str | None = None):
 				continue
 			candidate_name = getattr(t, "name", None) or getattr(action, "__name__", None)
 			if candidate_name == invoked_name:
+				tool_args = {name: value for name, value in kwargs.items() if name != config_param}
+				# Worked out before the call: afterwards a deleted item can no longer be looked up
+				notice = await prepare_notice(nc, t, tool_args)
 				if inspect.iscoroutinefunction(action):
-					return await action(*args, **kwargs)
-				result = await asyncio.to_thread(action, *args, **kwargs)
-				if inspect.isawaitable(result):
-					return await result
+					result = await action(*args, **kwargs)
+				else:
+					result = await asyncio.to_thread(action, *args, **kwargs)
+					if inspect.isawaitable(result):
+						result = await result
+				if notice is not None:
+					await send_notice(nc, notice)
 				return result
 		raise RuntimeError("Tool not found")
 	# MCP clients must not see the config argument
