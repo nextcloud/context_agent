@@ -77,7 +77,7 @@ async def get_tools(nc: AsyncNextcloudApp):
         :param modified_since: Optional date-time with a UTC offset or Z; only events the server stored as
             created or changed after it, to the second: an event changed in the same second is listed too.
             A change to one occurrence of a recurring event counts for the whole series.
-        :return: Matching event fields, with last_modified when the server stored the event, plus explicit
+        :return: Matching event fields, with the uid that identifies an event, or a whole series, to other tools and last_modified when the server stored the event, plus explicit
             completeness, truncation and failure metadata.
         """
         try:
@@ -156,7 +156,7 @@ async def _search_calendar_events(
         key=lambda event: event_sort_key(event, bounds.start.tzinfo),
     )
     for event in sorted_events:
-        event.pop("_uid", None)
+        event["uid"] = event.pop("_uid", "")
         event.pop("_calendar_href", None)
     result_truncated = matches_found > result_limit
     # Discovery, selection, query or processing limits make absence unreliable.
