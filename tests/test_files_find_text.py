@@ -221,6 +221,12 @@ def test_a_long_line_is_cut_around_the_match():
 	assert len(shown) <= files_lib.SEARCH_MAX_LINE_LENGTH + 2, len(shown)
 
 
+def test_a_long_line_is_cut_around_the_match_after_letters_that_casefold_to_more():
+	line = 'ß' * 400 + ' Hauptstraße ' + 'x' * 400
+	out = _find(_FakeAsyncNc(_file('/plan.md', line)), text='strasse', context_lines=0)
+	assert 'Hauptstraße' in out
+
+
 def test_a_text_on_several_lines_or_too_short_is_refused():
 	for text, reason in (('budget\ndraft', 'one line'), (' a ', 'at least 2 characters')):
 		try:
