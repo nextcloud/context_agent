@@ -26,7 +26,13 @@ class Response(BaseModel):
 ACCEPTED_OUTPUT_KEYS = ["file", "output", "images", "slide_deck", "slide_decks", "slide_deck_source", "sources", "contains_pii"]
 
 
-async def run_task(nc: AsyncNextcloudApp, type, task_input):
+async def run_task(nc: AsyncNextcloudApp, type, task_input, delete: bool = False):
+	"""Schedule a task, wait for it and return it once it succeeded.
+
+	With ``delete``, the task is deleted from Nextcloud once it is done, whether it succeeded, failed or
+	timed out: its input and output are not kept for the TaskProcessing cleanup, which removes them only
+	after months. For tasks whose input is personal data, e.g. a text to redact.
+	"""
 	i = 0
 	while i < 20:
 		try:
@@ -49,6 +55,25 @@ async def run_task(nc: AsyncNextcloudApp, type, task_input):
 	if i >= 20:
 		raise Exception("Failed to schedule task")
 
+	try:
+		return await _wait_for_result(nc, type, response)
+	finally:
+		if delete:
+			await _delete_task(nc, response)
+
+
+async def _delete_task(nc: AsyncNextcloudApp, response) -> None:
+	"""Delete the task scheduled with ``response``. A failure is logged with the task id only, never its content."""
+	task_id = (response or {}).get("task", {}).get("id") if isinstance(response, dict) else None
+	if task_id is None:
+		return
+	try:
+		await nc.ocs("DELETE", f"/ocs/v2.php/taskprocessing/task/{task_id}")
+	except Exception as e:  # noqa: BLE001 - the result is already taken; a failed deletion must not fail the tool
+		await log(nc, LogLvl.WARNING, f"Could not delete TaskProcessing task {task_id}: {type(e).__name__}")
+
+
+async def _wait_for_result(nc: AsyncNextcloudApp, type, response):
 	try:
 		task = Response.model_validate(response).task
 		await log(nc, LogLvl.DEBUG, task)

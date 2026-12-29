@@ -86,3 +86,61 @@ def test_contains_pii_passes():
 	# the answer of text_anonymizer:contains_pii is its only output
 	task = _run_task_with_output({"contains_pii": "true"})
 	assert task.output == {"contains_pii": "true"}
+
+
+class _RecordingNextcloudApp(_FakeNextcloudApp):
+	"""Serves one finished task with the given status, records deletions and log lines."""
+
+	def __init__(self, output, status="STATUS_SUCCESSFUL", fail_delete=False):
+		super().__init__(output)
+		self.status = status
+		self.fail_delete = fail_delete
+		self.deleted = []
+		self.logged = []
+
+	async def log(self, level, content):
+		self.logged.append(str(content))
+
+	async def ocs(self, method, path, json=None):
+		if method == "DELETE":
+			self.deleted.append(path)
+			if self.fail_delete:
+				raise RuntimeError("database is gone")
+			return None
+		return {"task": {"id": 7, "status": self.status, "output": self.output}}
+
+
+def test_a_task_is_kept_unless_deletion_is_asked_for():
+	nc = _RecordingNextcloudApp({"output": "x"})
+	asyncio.run(run_task(nc, "core:text2text", {"input": "a"}))
+	assert nc.deleted == []
+
+
+def test_a_successful_task_is_deleted_after_its_result_is_taken():
+	nc = _RecordingNextcloudApp({"output": "redacted"})
+	task = asyncio.run(run_task(nc, "text_anonymizer:redact_pii", {"input": "Anna"}, delete=True))
+	assert task.output == {"output": "redacted"}
+	assert nc.deleted == ["/ocs/v2.php/taskprocessing/task/7"]
+
+
+def test_a_failed_task_is_deleted_too():
+	from ex_app.lib.errors import UserFacingError
+
+	nc = _RecordingNextcloudApp(None, status="STATUS_FAILED")
+	try:
+		asyncio.run(run_task(nc, "text_anonymizer:redact_pii", {"input": "Anna"}, delete=True))
+	except UserFacingError:
+		pass
+	else:
+		raise AssertionError("a failed task must raise")
+	assert nc.deleted == ["/ocs/v2.php/taskprocessing/task/7"]
+
+
+def test_a_failed_deletion_keeps_the_result_and_logs_no_content():
+	nc = _RecordingNextcloudApp({"output": "redacted"}, fail_delete=True)
+	task = asyncio.run(run_task(nc, "text_anonymizer:redact_pii", {"input": "Anna Mueller"}, delete=True))
+	assert task.output == {"output": "redacted"}
+	warning = [line for line in nc.logged if "Could not delete" in line]
+	assert warning == ["Could not delete TaskProcessing task 7: RuntimeError"], nc.logged
+	assert not any("Anna" in line or "database is gone" in line for line in nc.logged)
+

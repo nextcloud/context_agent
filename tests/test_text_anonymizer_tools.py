@@ -35,11 +35,15 @@ class _FakeNextcloudApp:
 		self.tasktypes = {tasktype: {'optionalInputShapeEnumValues': enum} for tasktype in tasktypes}
 		self.contains = contains
 		self.scheduled = []
+		self.deleted = []
 
 	async def log(self, level, content):
 		"""Sink for run_task's debug logging."""
 
 	async def ocs(self, method, endpoint, json=None, **_kwargs):
+		if method == 'DELETE' and endpoint.startswith('/ocs/v2.php/taskprocessing/task/'):
+			self.deleted.append(int(endpoint.rsplit('/', 1)[1]))
+			return None
 		if endpoint == '/ocs/v2.php/taskprocessing/tasktypes':
 			return {'types': self.tasktypes}
 		if endpoint == '/ocs/v1.php/taskprocessing/schedule':
@@ -151,6 +155,18 @@ def test_empty_file_schedules_nothing(monkeypatch):
 def test_redact_text():
 	nc = _FakeNextcloudApp()
 	assert asyncio.run(_tools(nc)['redact_personal_data'](text=PLAIN)) == REDACTED
+
+
+def test_every_text_anonymizer_task_is_deleted_once_its_result_is_taken(monkeypatch):
+	# The task's input is the original text: it must not stay in Nextcloud until the TaskProcessing cleanup
+	_stub_file(monkeypatch)
+	nc = _FakeNextcloudApp()
+	tools = _tools(nc)
+	asyncio.run(tools['get_redacted_file_content'](file_path='/notes.txt'))
+	asyncio.run(tools['get_redacted_file_content_by_file_link'](file_url='https://nc.example.test/f/12'))
+	asyncio.run(tools['redact_personal_data'](text=PLAIN))
+	asyncio.run(tools['contains_personal_data'](text=PLAIN))
+	assert nc.deleted == [1, 2, 3, 4], nc.deleted
 
 
 def test_contains_personal_data_passes_the_answer_on():

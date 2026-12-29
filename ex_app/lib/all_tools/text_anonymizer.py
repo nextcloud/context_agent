@@ -3,8 +3,11 @@
 """Tools that hand the model text with its personal data redacted, by the Text Anonymizer app.
 
 The file tools read the file and redact its text before anything is returned, so the model only
-ever sees the redacted text. Reading a file with the plain file tools and redacting it afterwards
-would protect nothing: the model would have seen the personal data already.
+ever sees the redacted text. Each Text Anonymizer task is deleted once it is done, so the original
+text it was given does not stay in Nextcloud's task table until the TaskProcessing cleanup.
+
+Reading a file with the plain file tools and redacting it afterwards would protect nothing: the model
+would have seen the personal data already.
 
 No language is sent: Text Anonymizer takes the language of the text itself. Versions that cannot detect
 it would analyze every text as English and miss personal data in German text, so the tools are only
@@ -50,7 +53,7 @@ async def redact(nc: AsyncNextcloudApp, text: str) -> str:
 	"""The text with every piece of personal data replaced by a placeholder naming its type, e.g. <PERSON>."""
 	if not text.strip():
 		return text
-	return (await run_task(nc, REDACT_TASK_TYPE, {'input': text})).output['output']
+	return (await run_task(nc, REDACT_TASK_TYPE, {'input': text}, delete=True)).output['output']
 
 
 async def _redacted_file_text(nc: AsyncNextcloudApp, file_id: int) -> str:
@@ -127,7 +130,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			"""
 			if not text.strip():
 				return 'false'
-			return (await run_task(nc, CONTAINS_TASK_TYPE, {'input': text})).output['contains_pii']
+			return (await run_task(nc, CONTAINS_TASK_TYPE, {'input': text}, delete=True)).output['contains_pii']
 
 		tools.append(contains_personal_data)
 
