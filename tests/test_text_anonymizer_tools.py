@@ -13,10 +13,12 @@ lookups are replaced by stubs, because the real ones do WebDAV requests.
 import asyncio
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ex_app.lib.all_tools import text_anonymizer  # noqa: E402
+from ex_app.lib.all_tools.lib import files as files_lib  # noqa: E402
 
 REDACT = 'text_anonymizer:redact_pii'
 CONTAINS = 'text_anonymizer:contains_pii'
@@ -27,8 +29,10 @@ REDACTED = 'Call <PERSON> at <PHONE_NUMBER>.'
 class _FakeNextcloudApp:
 	"""Records the scheduled tasks; serves immediately successful Text Anonymizer tasks."""
 
-	def __init__(self, tasktypes=(REDACT, CONTAINS), contains='true'):
-		self.tasktypes = {tasktype: {} for tasktype in tasktypes}
+	def __init__(self, tasktypes=(REDACT, CONTAINS), contains='true', languages=('auto', 'en', 'de')):
+		# Text Anonymizer after 0.2.0 offers 'auto'; 0.2.0 only 'en' and 'de'
+		enum = {'language': [{'name': value, 'value': value} for value in languages]}
+		self.tasktypes = {tasktype: {'optionalInputShapeEnumValues': enum} for tasktype in tasktypes}
 		self.contains = contains
 		self.scheduled = []
 
@@ -77,6 +81,11 @@ def test_available_only_with_the_redact_task_type():
 	assert not asyncio.run(text_anonymizer.is_available(_FakeNextcloudApp(tasktypes=())))
 
 
+def test_not_available_when_text_anonymizer_cannot_detect_the_language():
+	# Text Anonymizer 0.2.0 analyzes every text as English and would miss personal data in German text
+	assert not asyncio.run(text_anonymizer.is_available(_FakeNextcloudApp(languages=('en', 'de'))))
+
+
 def test_contains_tool_only_with_its_task_type():
 	assert 'contains_personal_data' in _tools(_FakeNextcloudApp())
 	assert 'contains_personal_data' not in _tools(_FakeNextcloudApp(tasktypes=(REDACT,)))
@@ -103,7 +112,32 @@ def test_unreadable_file_is_reported_without_scheduling(monkeypatch):
 	_stub_file(monkeypatch, error='Folder found at the given file id, skipping download')
 	nc = _FakeNextcloudApp()
 	result = asyncio.run(_tools(nc)['get_redacted_file_content'](file_path='/notes.txt'))
-	assert result.startswith('Failed to read the file:'), result
+	assert result == text_anonymizer.UNREADABLE_FILE, result
+	assert nc.scheduled == []
+
+
+def test_a_too_large_file_does_not_point_to_a_tool_that_reads_it_unredacted(monkeypatch):
+	# The real get_file_contents: its message for a large file suggests find_text_in_file,
+	# which returns the original lines with the personal data in them
+	_stub_file(monkeypatch)
+	monkeypatch.setattr(text_anonymizer, 'get_file_contents', files_lib.get_file_contents)
+	large = SimpleNamespace(
+		is_dir=False,
+		info=SimpleNamespace(fileid=12, mimetype='text/plain', content_length=files_lib.MAX_FILE_SIZE * 2),
+	)
+
+	async def get_file_node(nc, file_id):
+		return large
+
+	monkeypatch.setattr(text_anonymizer, 'get_file_node', get_file_node)
+	nc = _FakeNextcloudApp()
+	for name, argument in (
+		('get_redacted_file_content', {'file_path': '/notes.txt'}),
+		('get_redacted_file_content_by_file_link', {'file_url': 'https://nc.example.test/f/12'}),
+	):
+		result = asyncio.run(_tools(nc)[name](**argument))
+		assert result == text_anonymizer.UNREADABLE_FILE, result
+		assert 'Find lines' not in result and 'too large to download' not in result
 	assert nc.scheduled == []
 
 
