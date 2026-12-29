@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
-from langchain_core.runnables import RunnableLambda
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
@@ -153,9 +153,8 @@ def is_server_unavailable(error: BaseException) -> bool:
 	return isinstance(status, int) and (status == 429 or status >= 500)
 
 
-def handle_tool_error(state) -> dict:
-	error = state.get("error")
-	tool_calls = state["messages"][-1].tool_calls
+def handle_tool_error(error: Exception, tool_call) -> ToolMessage:
+	"""Answer a call that raised with its error and what to do about it."""
 	lines = traceback.format_exception(error)
 	print("\n".join(lines))
 	if is_server_unavailable(error):
@@ -163,18 +162,13 @@ def handle_tool_error(state) -> dict:
 		        " Do not keep retrying it; tell the user what could not be done.")
 	else:
 		hint = "please fix your mistakes."
-	return {
-		"messages": [
-			ToolMessage(
-				content=f"Error: {repr(error)}\n {hint}",
-				tool_call_id=tc["id"],
-				name=tc["name"],
-				status="error",
-				additional_kwargs={OUTCOME_KEY: OUTCOME_FAILED},
-			)
-			for tc in tool_calls
-		]
-	}
+	return ToolMessage(
+		content=f"Error: {repr(error)}\n {hint}",
+		tool_call_id=tool_call["id"],
+		name=tool_call["name"],
+		status="error",
+		additional_kwargs={OUTCOME_KEY: OUTCOME_FAILED},
+	)
 
 
 def answer_denied_calls(tool_calls, user_text: str) -> list[ToolMessage]:
@@ -295,10 +289,21 @@ def model_for_turn(state, bound_model, make_unbound_model) -> tuple[Any, dict]:
 def stop_repeated_calls(state) -> dict:
 	return {"messages": _answer_repeated_calls(state, last_turn=True), "tools_withheld": True}
 
-def create_tool_node_with_fallback(tools: list) -> dict:
-	return ToolNode(tools).with_fallbacks(
-		[RunnableLambda(handle_tool_error)], exception_key="error"
-	)
+async def _answer_tool_call(request, execute):
+	"""Run a single call. An error is caught here, for this call only: once it
+	leaves the ToolNode, the results of the other calls in the batch are lost.
+	"""
+	try:
+		return await execute(request)
+	except GraphBubbleUp:
+		# langgraph's own control flow, e.g. an interrupt, is no failure
+		raise
+	except Exception as error:
+		return handle_tool_error(error, request.tool_call)
+
+
+def create_tool_node(tools: list) -> ToolNode:
+	return ToolNode(tools, awrap_tool_call=_answer_tool_call)
 
 async def get_graph(
 	call_model,
@@ -317,8 +322,8 @@ async def get_graph(
 
 	# Define the two nodes we will cycle between
 	workflow.add_node("agent", call_model)
-	workflow.add_node(AUTO_TOOLS_NODE, create_tool_node_with_fallback(tools))
-	workflow.add_node(CONFIRM_TOOLS_NODE, create_tool_node_with_fallback(tools))
+	workflow.add_node(AUTO_TOOLS_NODE, create_tool_node(tools))
+	workflow.add_node(CONFIRM_TOOLS_NODE, create_tool_node(tools))
 	workflow.add_node(REPEATED_CALLS_NODE, answer_repeated_calls)
 	workflow.add_node(STOP_REPEATED_CALLS_NODE, stop_repeated_calls)
 
