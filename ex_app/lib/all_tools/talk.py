@@ -7,7 +7,7 @@ from typing import Optional
 
 import pytz
 from langchain_core.tools import tool
-from nc_py_api import AsyncNextcloudApp
+from nc_py_api import AsyncNextcloudApp, NextcloudException
 from nc_py_api.talk import Conversation, ConversationType, TalkMessage
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
@@ -100,6 +100,45 @@ def shared_objects(message_parameters) -> list:
 
 def is_user(actor_type, actor_id, user_id: str) -> bool:
 	return actor_type == 'users' and actor_id == user_id
+
+
+def message_text(message: dict) -> str | None:
+	"""The text as the user sees it, or None for a deleted message.
+
+	Talk keeps a deleted message under its author, with deleted: true and a notice like
+	"Message deleted by author" as its text, which is not something anyone wrote.
+	"""
+	if message.get('deleted'):
+		return None
+	return resolve_mentions(message.get('message', ''), message.get('messageParameters'))
+
+
+def thread_summary(info: dict, user_id: str, tz) -> dict:
+	"""One entry of Talk's recent threads: the thread, who started it with what, and the latest reply."""
+	thread = info.get('thread') or {}
+	first = info.get('first') or {}
+	last = info.get('last') or {}
+	summary = {
+		'thread_id': thread.get('id'),
+		'title': thread.get('title'),
+		'replies': thread.get('numReplies', 0),
+		'last_activity': datetime.fromtimestamp(thread.get('lastActivity', 0), tz).isoformat(timespec='minutes'),
+		# Talk sends no first message once it has expired; a deleted one keeps its author
+		'started_by': first.get('actorDisplayName'),
+		'started_by_you': is_user(first.get('actorType'), first.get('actorId'), user_id),
+		'first_message': message_text(first) if first else None,
+	}
+	# Without replies Talk gives the first message as the last one too, or nothing
+	if summary['replies'] and last and last.get('id') != thread.get('id'):
+		summary['last_reply'] = {
+			'actor': last.get('actorDisplayName'),
+			'by_you': is_user(last.get('actorType'), last.get('actorId'), user_id),
+			'message': message_text(last),
+			'sent_at': datetime.fromtimestamp(last.get('timestamp', 0), tz).isoformat(timespec='minutes'),
+		}
+		if last.get('deleted'):
+			summary['last_reply']['deleted'] = True
+	return summary
 
 
 async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, int | None]:
@@ -366,6 +405,44 @@ async def get_tools(nc: AsyncNextcloudApp):
 				result['next_before_id'] = next_before_id
 		return json.dumps(result)
 
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def list_threads(conversation_name: str, limit: int = 25):
+		"""
+		List the threads of a conversation in the Nextcloud Talk app, the most recently active first.
+		A thread is a titled side discussion that starts from one message; its replies do not show in the main chat.
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
+		:param limit: The number of threads to return (at most 50)
+		:return: the conversation name, the user's id (you_are), and threads, each with:
+			thread_id; title; replies: the number of replies;
+			last_activity in the user's timezone;
+			started_by, started_by_you, and first_message: the message the thread started from (null if it was deleted or has expired);
+			last_reply: actor, by_you, message and sent_at of the newest reply, left out when there are no replies;
+			if that reply was deleted, its message is null and deleted is true.
+		"""
+		conversation = await _get_conversation(conversation_name)
+		user_id = await nc.user
+		tz = profile_timezone(await user_timezone_async(nc)) or pytz.utc
+		try:
+			threads = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/threads/recent', params={
+				'limit': min(max(limit, 1), 50),
+			})
+		except NextcloudException as e:
+			if e.status_code != 404:
+				raise
+			# The route is missing in Talk before 22, also on the remote server of a federated conversation.
+			# Talk also answers 404 when the user is no longer a participant.
+			raise ValueError(
+				'Talk could not list threads for this conversation; its server may not support threads,'
+				' or you are no longer a participant.'
+			) from e
+		return json.dumps({
+			'conversation': conversation.display_name,
+			'you_are': user_id,
+			'threads': [thread_summary(t, user_id, tz) for t in threads],
+		})
+
 	# --- Reactions ---
 
 	@tool
@@ -593,6 +670,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		create_public_conversation,
 		send_message_to_conversation,
 		list_messages_in_conversation,
+		list_threads,
 		add_reaction,
 		remove_reaction,
 		list_reactions,
