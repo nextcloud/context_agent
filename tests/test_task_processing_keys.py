@@ -80,3 +80,9 @@ if __name__ == "__main__":
                 failed += 1
                 print(f"FAIL {name}: {type(exc).__name__}: {exc}")
     sys.exit(1 if failed else 0)
+
+
+def test_contains_pii_passes():
+	# the answer of text_anonymizer:contains_pii is its only output
+	task = _run_task_with_output({"contains_pii": "true"})
+	assert task.output == {"contains_pii": "true"}
