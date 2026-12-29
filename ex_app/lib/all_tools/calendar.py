@@ -6,6 +6,7 @@ import time
 import uuid
 from datetime import date, datetime, timezone, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
@@ -37,7 +38,7 @@ from ex_app.lib.all_tools.lib.calendar_search import (
 	parse_calendar_data,
 )
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
-from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone, weekday_date
+from ex_app.lib.all_tools.lib.tz import get_timezone, profile_timezone, user_timezone, user_timezone_async, weekday_date
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 from ex_app.lib.nc_clients import sync_client
@@ -169,7 +170,10 @@ def _invitations_in_response(
 
 
 async def _pending_invitations(nc: AsyncNextcloudApp, now: datetime) -> dict:
-	bounds = SearchBounds(start=now, end=now + timedelta(days=MAX_RANGE_DAYS))
+	# All-day events and those without a timezone take place in the user's
+	profile_tz = profile_timezone(await user_timezone_async(nc))
+	start = now.astimezone(ZoneInfo(profile_tz.zone) if profile_tz else timezone.utc)
+	bounds = SearchBounds(start=start, end=start + timedelta(days=MAX_RANGE_DAYS))
 	principal, principal_xml = await _current_user_principal(nc)
 	addresses = parse_user_addresses(principal_xml)
 	calendars, uninspected = await _calendars_of_principal(nc, principal_xml, subscriptions=False)
@@ -181,7 +185,9 @@ async def _pending_invitations(nc: AsyncNextcloudApp, now: datetime) -> dict:
 	if uninspected:
 		failures.append({'error': 'Some calendars could not be inspected', 'count': uninspected})
 
-	query = calendar_query_body(bounds)
+	# The server takes those events to be in UTC, so it is asked for a day more on either side
+	margin = timedelta(days=1)
+	query = calendar_query_body(SearchBounds(start=bounds.start - margin, end=bounds.end + margin))
 	semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALENDAR_QUERIES)
 
 	async def check(calendar):

@@ -59,9 +59,11 @@ class _FakeDav:
 		self.calendars = calendars
 		self.emails = emails
 		self.home_headers = None
+		self.queries = []
 
 	async def request(self, method, url, headers=None, data=None):
 		if method == 'REPORT':
+			self.queries.append(data)
 			_, events = self.calendars[url.strip('/').rsplit('/', 1)[-1]]
 			if isinstance(events, int):
 				return SimpleNamespace(status_code=events, text='')
@@ -88,14 +90,27 @@ class _FakeDav:
 		return SimpleNamespace(status_code=207, text=body)
 
 
+class _FakeNc:
+	def __init__(self, dav, timezone_name):
+		cfg = SimpleNamespace(endpoint='http://nc', dav_endpoint=f'http://nc{DAV}')
+		self._session = SimpleNamespace(adapter_dav=dav, cfg=cfg)
+		self.timezone_name = timezone_name
+
+	@property
+	async def user(self):
+		return 'me'
+
+	async def ocs(self, method, path):
+		assert (method, path) == ('GET', '/ocs/v2.php/cloud/user')
+		return {'id': 'me', 'timezone': self.timezone_name}
+
+
 def _list(*events, **kwargs):
 	return _run(_FakeDav({'personal': (ME, list(events))}, **kwargs))
 
 
-def _run(dav):
-	cfg = SimpleNamespace(endpoint='http://nc', dav_endpoint=f'http://nc{DAV}')
-	nc = SimpleNamespace(_session=SimpleNamespace(adapter_dav=dav, cfg=cfg))
-	return asyncio.run(calendar._pending_invitations(nc, NOW))
+def _run(dav, now=NOW, timezone_name=None):
+	return asyncio.run(calendar._pending_invitations(_FakeNc(dav, timezone_name), now))
 
 
 def _uids(result):
@@ -209,6 +224,33 @@ def test_a_broken_event_or_calendar_is_reported_and_hides_nothing_else():
 def test_a_user_without_an_email_address_is_told_so():
 	assert 'no email address' in _list(emails=())['note']
 	assert 'note' not in _list()
+
+
+def test_all_day_and_floating_events_follow_the_users_timezone():
+	all_day = _ics(_vevent('all-day', _attendee()).replace('DTSTART:20270104T090000Z', 'DTSTART;VALUE=DATE:20261229').replace(
+		'DURATION:PT1H', 'DTEND;VALUE=DATE:20261230'))
+	floating = _ics(_vevent('floating', _attendee(), start='20261229T180000'))
+
+	def listed(now, timezone_name):
+		dav = _FakeDav({'personal': (ME, [all_day, floating])})
+		return _uids(_run(dav, now, timezone_name)), dav.queries
+
+	# 17:00 on the 29th in Los Angeles, already the 30th in UTC
+	uids, [query] = listed(datetime(2026, 12, 30, 1, 0, tzinfo=timezone.utc), 'America/Los_Angeles')
+	assert uids == ['all-day', 'floating']
+	# The server reads both events as UTC, so it has to be asked for more than what is still going on
+	assert 'start="20261229T010000Z"' in query
+	# 01:00 on the 30th in Kyiv, still the 29th in UTC
+	assert listed(datetime(2026, 12, 29, 23, 0, tzinfo=timezone.utc), 'Europe/Kyiv')[0] == []
+
+
+def test_the_order_of_all_day_events_holds_across_a_clock_change():
+	all_day = _vevent('all-day', _attendee(), start='20270701').replace('DTSTART:', 'DTSTART;VALUE=DATE:').replace(
+		'DURATION:PT1H', 'DURATION:P1D')
+	# 00:30 in Berlin in summer, after the start of the day
+	timed = _vevent('timed', _attendee(), start='20270630T223000Z')
+	dav = _FakeDav({'personal': (ME, [_ics(timed), _ics(all_day)])})
+	assert _uids(_run(dav, timezone_name='Europe/Berlin')) == ['all-day', 'timed']
 
 
 if __name__ == '__main__':
