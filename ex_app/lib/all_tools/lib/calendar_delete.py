@@ -153,7 +153,9 @@ def without_occurrence(event: StoredEvent, occurrence: Any, increase_sequence: b
 	start = series['DTSTART']
 	if isinstance(original, datetime) and original.tzinfo is not None and start.dt.tzinfo is not None:
 		original = original.astimezone(start.dt.tzinfo)
-	series.add('EXDATE', original)
+	# Not the name icalendar knows the timezone by: clients look it up among the event's own VTIMEZONEs
+	timezone_name = start.params.get('TZID')
+	series.add('EXDATE', original, parameters={'TZID': timezone_name} if timezone_name else None)
 	if increase_sequence:
 		sequence = int(series.get('SEQUENCE', 0)) + 1
 		series.pop('SEQUENCE', None)

@@ -193,6 +193,14 @@ def test_an_all_day_occurrence_is_taken_out_as_a_date():
 	assert 'EXDATE;VALUE=DATE:20270118' in nc.writes[0][3]
 
 
+def test_an_outlook_timezone_name_is_kept():
+	nc = _with(_vevent(WEEKLY, 'EXDATE;TZID=W. Europe Standard Time:20270125T090000').replace('Europe/Berlin', 'W. Europe Standard Time'))
+	_call(nc, occurrence_start='2027-01-18T09:00:00+01:00')
+	assert _dates_left(nc) == ['01-11 09:00', '02-01 09:00']
+	assert 'EXDATE;TZID=W. Europe Standard Time:20270118T090000' in nc.writes[0][3]
+	assert 'Europe/Berlin' not in nc.writes[0][3]
+
+
 def test_deleting_the_last_occurrence_left_deletes_the_event():
 	nc = _with(_vevent('RRULE:FREQ=WEEKLY;COUNT=2', 'EXDATE;TZID=Europe/Berlin:20270111T090000'))
 	_call(nc, occurrence_start='2027-01-18T09:00:00+01:00')
