@@ -8,7 +8,6 @@ from typing import Optional
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp, NextcloudException
-from nc_py_api._exceptions import NextcloudExceptionNotFound
 from nc_py_api.talk import Conversation, ConversationType, TalkMessage
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
@@ -450,7 +449,9 @@ async def get_tools(nc: AsyncNextcloudApp):
 			threads = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/threads/recent', params={
 				'limit': min(max(limit, 1), 50),
 			})
-		except NextcloudExceptionNotFound as e:
+		except NextcloudException as e:
+			if e.status_code != 404:
+				raise
 			# The route is missing in Talk before 22, also on the remote server of a federated conversation.
 			# Talk also answers 404 when the user is no longer a participant.
 			raise ValueError(
