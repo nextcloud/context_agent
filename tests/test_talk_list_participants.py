@@ -9,6 +9,7 @@ Run standalone:
 or via pytest when available. The network layer is stubbed with fakes.
 """
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -28,6 +29,7 @@ from ex_app.lib.all_tools.lib.impulse import (  # noqa: E402
 
 TOKEN = 'abc123'
 PARTICIPANTS = f'/ocs/v2.php/apps/spreed/api/v4/room/{TOKEN}/participants'
+EMAIL_HASH = hashlib.sha256(b'x@example.org').hexdigest()
 RAW = [
 	{
 		'attendeeId': 1, 'actorType': 'users', 'actorId': 'alice', 'displayName': 'Alice', 'participantType': 1,
@@ -39,7 +41,11 @@ RAW = [
 		'inCall': 0, 'lastPing': 0, 'sessionIds': [], 'status': 'offline', 'statusMessage': None,
 	},
 	{'attendeeId': 3, 'actorType': 'groups', 'actorId': 'marketing', 'displayName': 'Marketing', 'participantType': 3, 'inCall': 0},
-	{'attendeeId': 4, 'actorType': 'emails', 'actorId': 'x@example.org', 'displayName': 'x@example.org', 'participantType': 4, 'inCall': 0},
+	# Invited by email and no name set yet: Talk gives moderators the address in invitedActorId only
+	{
+		'attendeeId': 4, 'actorType': 'emails', 'actorId': EMAIL_HASH, 'displayName': '', 'invitedActorId': 'x@example.org',
+		'participantType': 4, 'inCall': 0,
+	},
 	{'attendeeId': 5, 'actorType': 'federated_users', 'actorId': 'dana@other.cloud', 'displayName': 'Dana', 'participantType': 99, 'inCall': 1},
 ]
 
@@ -93,6 +99,17 @@ def test_keeps_groups_and_outside_participants_and_unknown_roles():
 	assert (by_name['x@example.org']['actor_type'], by_name['x@example.org']['role']) == ('emails', 'guest')
 	assert (by_name['Dana']['actor_type'], by_name['Dana']['role']) == ('federated_users', 'unknown')
 	assert by_name['Dana']['in_call'] is True
+
+
+def test_email_guest_without_a_name_is_named_by_the_address():
+	guest = next(p for p in RAW if p['actorType'] == 'emails')
+	summary = talk.participant_summary(guest)
+	assert (summary['name'], summary['actor_id']) == ('x@example.org', EMAIL_HASH), summary
+	# A name the guest has set wins
+	assert talk.participant_summary({**guest, 'displayName': 'Xenia'})['name'] == 'Xenia'
+	# Talk leaves the address out for users who are not moderators
+	hidden = {k: v for k, v in guest.items() if k != 'invitedActorId'}
+	assert talk.participant_summary(hidden)['name'] == ''
 
 
 def test_in_call_first_then_online_then_talks_order():

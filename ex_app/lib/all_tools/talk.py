@@ -61,7 +61,8 @@ PARTICIPANT_ROLES = {
 def participant_summary(participant: dict) -> dict:
 	"""The fields of a Talk participant the model acts on; Talk sends some thirty."""
 	summary = {
-		'name': participant.get('displayName'),
+		# A guest invited by email has no name until they set one; Talk gives moderators the address they were invited with
+		'name': participant.get('displayName') or participant.get('invitedActorId') or '',
 		# users, groups, circles, guests, emails, federated_users, phones, bots
 		'actor_type': participant.get('actorType'),
 		'actor_id': participant.get('actorId'),
@@ -299,6 +300,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		List the participants of a conversation in the Nextcloud Talk app: who is in it, their role, whether they are in the call, and their user status.
 		Groups and teams added as a whole appear as one participant with actor_type groups or circles.
+		A guest who has not set a name is listed by the email address they were invited with, or with an empty name
+		if they joined by link or the user is not a moderator (only moderators see the address).
 		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
 		:return: list of participants, those in the call first, then those online, with name, actor_type (users, groups, circles, guests, emails, federated_users, phones, bots), actor_id, role (owner, moderator, user, guest, user joined by public link, guest moderator), in_call (can stay true for up to about two minutes after someone drops out),
 			and status and status_message when Talk provides them (not in conversations of 1000 or more participants, or without the user status app)
