@@ -416,6 +416,57 @@ def test_confirmation_label_marks_new_public_tags():
 	assert labels == {'file': ['/Docs/report.txt'], 'tag': ['New Tag']}, labels
 
 
+def test_list_tags_returns_visible_tags_with_assignability():
+	nc = _FakeAsyncNc(unassignable=['Finance'])
+	result = asyncio.run(_tools(nc)['list_tags'].coroutine())
+	assert result == [
+		{'id': '1', 'name': 'Finance', 'can_assign': False},
+		{'id': '2', 'name': 'Urgent', 'can_assign': True},
+	], result
+
+
+def test_get_file_tags_returns_tags_for_each_file():
+	nc = _FakeAsyncNc(relations={101: {'1'}, 202: {'1', '2'}})
+	result = _call(nc, 'get_file_tags', file_paths=['/Docs/report.txt', '/Docs/notes.txt'])
+	assert result == [
+		{'path': '/Docs/report.txt', 'tags': [
+			{'id': '1', 'name': 'Finance', 'can_assign': True},
+		]},
+		{'path': '/Docs/notes.txt', 'tags': [
+			{'id': '1', 'name': 'Finance', 'can_assign': True},
+			{'id': '2', 'name': 'Urgent', 'can_assign': True},
+		]},
+	], result
+
+
+def test_get_file_tags_rejects_a_missing_file():
+	nc = _FakeAsyncNc()
+	try:
+		_call(nc, 'get_file_tags', file_paths=['/Docs/nope.txt'])
+	except Exception as exc:
+		assert 'nope.txt' in str(exc)
+	else:
+		raise AssertionError('a missing file was accepted')
+
+
+def test_read_only_tag_tools_change_nothing():
+	nc = _FakeAsyncNc()
+	tools = _tools(nc)
+	for tool_name, args in (('list_tags', {}), ('get_file_tags', {'file_paths': ['/Docs/report.txt']})):
+		tool = tools[tool_name]
+		assert asyncio.run(get_impulse_hook(tool)(**args)) == ImpulseRadius.SELF, tool_name
+		assert asyncio.run(classify_destructive(tool, args)) is False, tool_name
+		assert asyncio.run(classify_reversibility(tool, args)) == Reversibility.REVERSIBLE, tool_name
+		assert asyncio.run(classify_item_count(tool, args, 11)) == 0, tool_name
+		classification = CallClassification(
+			asyncio.run(classify_tool_call(tool, args)),
+			asyncio.run(classify_destructive(tool, args)),
+			asyncio.run(classify_reversibility(tool, args)),
+			asyncio.run(classify_item_count(tool, args, 11)),
+		)
+		assert not ConfirmationPolicy().needs_confirmation([classification]), tool_name
+
+
 if __name__ == '__main__':
 	for name, fn in list(globals().items()):
 		if name.startswith('test_') and callable(fn):

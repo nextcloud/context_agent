@@ -34,8 +34,8 @@ from ex_app.lib.all_tools.lib.files import (
 from ex_app.lib.all_tools.lib.systemtags import (
 	assign_file_tag,
 	create_tag,
-	get_file_tags,
-	list_tags,
+	get_file_tags as fetch_file_tags,
+	list_tags as fetch_tags,
 	unassign_file_tag,
 )
 from ex_app.lib.all_tools.lib.session import nc_dav_request
@@ -107,7 +107,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		names = _normalize_tag_names(tags)
 		if not create_missing:
 			return {'file': files, 'tag': names}
-		existing = {tag['name'].casefold() for tag in await list_tags(nc)}
+		existing = {tag['name'].casefold() for tag in await fetch_tags(nc)}
 		new_names = [name for name in names if name.casefold() not in existing]
 		existing_names = [name for name in names if name.casefold() in existing]
 		labels = {'file': files}
@@ -121,7 +121,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return [await resolve_file_id_by_path(nc, path) for path in paths]
 
 	async def resolve_tags(tag_names, *, create_missing=False, suggest_create=False):
-		tags = await list_tags(nc)
+		tags = await fetch_tags(nc)
 		by_name = {tag['name'].casefold(): tag for tag in tags}
 		for name in tag_names:
 			tag = by_name.get(name.casefold())
@@ -530,6 +530,34 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return {"status": "success", "deleted": path}
 
 	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def list_tags():
+		"""
+		List the system tags the current user can see.
+		Use these names with add_tags and remove_tags; can_assign says whether
+		the user may assign or remove each tag.
+		:return: list of tags with their ids, names and assignability
+		"""
+		return await fetch_tags(nc)
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def get_file_tags(file_paths: list[str]):
+		"""
+		Get the system tags assigned to one or more files or folders.
+		:param file_paths: list of paths of files/folders relative to the user's files root
+		:return: list with each path and the tags assigned to it
+		"""
+		paths = _normalize_file_paths(file_paths)
+		file_ids = await resolve_file_ids(paths)
+		result = []
+		for path, file_id in zip(paths, file_ids):
+			result.append({'path': path, 'tags': await fetch_file_tags(nc, file_id)})
+		return result
+
+	@tool
 	@impulse(tags_radius)
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
@@ -551,7 +579,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		file_ids = await resolve_file_ids(paths)
 		resolved_tags = await resolve_tags(tag_names, create_missing=create_missing, suggest_create=True)
 		for file_id in file_ids:
-			assigned = {tag['id'] for tag in await get_file_tags(nc, file_id)}
+			assigned = {tag['id'] for tag in await fetch_file_tags(nc, file_id)}
 			for tag in resolved_tags:
 				if tag['id'] not in assigned:
 					await assign_file_tag(nc, file_id, tag['id'])
@@ -576,7 +604,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		file_ids = await resolve_file_ids(paths)
 		resolved_tags = await resolve_tags(tag_names, create_missing=False)
 		for file_id in file_ids:
-			assigned = {tag['id'] for tag in await get_file_tags(nc, file_id)}
+			assigned = {tag['id'] for tag in await fetch_file_tags(nc, file_id)}
 			for tag in resolved_tags:
 				if tag['id'] in assigned:
 					await unassign_file_tag(nc, file_id, tag['id'])
@@ -596,6 +624,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		copy_file,
 		convert_file,
 		delete_file,
+		list_tags,
+		get_file_tags,
 		add_tags,
 		remove_tags
 	]
