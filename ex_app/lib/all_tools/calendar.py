@@ -30,6 +30,7 @@ from ex_app.lib.all_tools.lib.calendar_delete import (
 	event_query,
 	find_occurrence,
 	is_organizer,
+	is_single_date_invitation,
 	parse_addresses,
 	parse_events,
 	people_told,
@@ -449,6 +450,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 			raise ValueError(
 				'This is a recurring event: pass occurrence_start to delete one occurrence, or whole_series to delete'
 				' all of them. Ask the user which one they mean if they did not say. Nothing was deleted.'
+			)
+		if is_single_date_invitation(event, addresses):
+			raise ValueError(
+				'The user was invited to only one date of a recurring event, and Nextcloud cannot delete such an'
+				' invitation. Nothing was deleted.'
 			)
 		told = people_told(event, addresses)
 		title = event.main.get('SUMMARY', '')

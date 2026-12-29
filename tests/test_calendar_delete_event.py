@@ -236,6 +236,19 @@ def test_the_result_says_who_is_told():
 	assert _call(_with(_vevent(*BY_ALICE))).endswith('The server sends a decline to alice@example.net.')
 
 
+def test_an_invitation_to_a_single_date_of_a_series_is_explained_not_tried():
+	# Nextcloud fails with a server error on deleting it, whatever the answer to the invitation was
+	date = 'RECURRENCE-ID;TZID=Europe/Berlin:20270111T090000'
+	for people in (BY_ALICE, [line.replace('ACCEPTED', 'DECLINED') for line in BY_ALICE]):
+		nc = _with(_vevent(*people, date))
+		assert 'only one date of a recurring event' in _error(nc)
+		assert nc.writes == []
+	# these work: nothing is sent for a cancelled event, or one the user is not invited to
+	for lines in ((*BY_ALICE, date, 'STATUS:CANCELLED'), (BY_ALICE[0], BY_ALICE[2], date)):
+		nc = _with(_vevent(*lines))
+		assert 'Deleted the event' in _call(nc)
+
+
 def test_nobody_is_told_twice_that_an_invitation_was_declined():
 	declined = [line.replace('ACCEPTED', 'DECLINED') for line in BY_ALICE]
 	assert 'The server' not in _call(_with(_vevent(*declined)))

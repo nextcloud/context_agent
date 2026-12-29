@@ -174,6 +174,16 @@ def is_organizer(event: StoredEvent, owner_addresses: set[str]) -> bool:
 	return organizer is not None and _normalized(organizer) in owner_addresses
 
 
+def is_single_date_invitation(event: StoredEvent, owner_addresses: set[str] | None) -> bool:
+	"""Whether the calendar's owner was invited to single dates of a series only, so the series itself is not stored.
+
+	Nextcloud cannot delete such an event: working out the decline to send fails with a server error.
+	"""
+	if any(component.get('RECURRENCE-ID') is None for component in event.components):
+		return False
+	return not is_organizer(event, owner_addresses or set()) and bool(people_told(event, owner_addresses))
+
+
 def people_told(event: StoredEvent, owner_addresses: set[str] | None) -> list[str]:
 	"""Whom the server sends a message when the event is deleted from the calendar of the user with these addresses.
 
