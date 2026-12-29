@@ -406,10 +406,23 @@ async def _read_searchable_text(nc: AsyncNextcloudApp, node: FsNode) -> str:
 	return text
 
 
+def _original_position(line: str, position: int) -> int:
+	"""The index in a line of the character at a position of the casefolded line, which can be longer, e.g. ß -> ss."""
+	if len(line.casefold()) == len(line):
+		return position
+	folded_length = 0
+	for index, char in enumerate(line):
+		folded_length += len(char.casefold())
+		if folded_length > position:
+			return index
+	return len(line)
+
+
 def _shorten_line(line: str, position: int) -> str:
-	"""A line cut to SEARCH_MAX_LINE_LENGTH characters around the position of a match."""
+	"""A line cut to SEARCH_MAX_LINE_LENGTH characters around a match at a position of the casefolded line."""
 	if len(line) <= SEARCH_MAX_LINE_LENGTH:
 		return line
+	position = _original_position(line, position)
 	start = max(0, min(position - SEARCH_MAX_LINE_LENGTH // 3, len(line) - SEARCH_MAX_LINE_LENGTH))
 	end = start + SEARCH_MAX_LINE_LENGTH
 	return ('…' if start > 0 else '') + line[start:end] + ('…' if end < len(line) else '')
