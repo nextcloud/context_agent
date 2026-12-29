@@ -7,7 +7,7 @@ from typing import Optional
 
 import pytz
 from langchain_core.tools import tool
-from nc_py_api import AsyncNextcloudApp
+from nc_py_api import AsyncNextcloudApp, NextcloudException
 from nc_py_api._exceptions import NextcloudExceptionNotFound
 from nc_py_api.talk import Conversation, ConversationType, TalkMessage
 
@@ -142,15 +142,53 @@ def thread_summary(info: dict, user_id: str, tz) -> dict:
 	return summary
 
 
-async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, int | None]:
+def message_entry(m: TalkMessage, user_id: str, tz) -> dict:
+	"""A message as the tools return it: who wrote it when, whom it addresses and what it shares."""
+	parent = m.parent if isinstance(m.parent, dict) else {}
+	entry = {
+		'id': m.message_id,
+		'timestamp': m.timestamp,
+		'sent_at': datetime.fromtimestamp(m.timestamp, tz).isoformat(),
+		'actor': m.actor_display_name,
+		'actor_id': m.actor_id,
+		'by_you': is_user(m.actor_type, m.actor_id, user_id),
+		'message': resolve_mentions(m.message, m.message_parameters),
+		'mentions_you': mentions_user(m.message_parameters, user_id),
+		'reply_to': parent.get('actorDisplayName'),
+		'reply_to_you': is_user(parent.get('actorType'), parent.get('actorId'), user_id),
+		'is_replyable': m.is_replyable,
+		'reactions': m.reactions,
+	}
+	objects = shared_objects(m.message_parameters)
+	if objects:
+		entry['objects'] = objects
+	return entry
+
+
+def thread_message_entry(message: dict, thread_id: int, user_id: str, tz) -> dict:
+	"""A message of a thread. Unlike in the main chat, its parent does not always mean a reply."""
+	entry = message_entry(TalkMessage(message), user_id, tz)
+	if (message.get('parent') or {}).get('id') == thread_id:
+		# Talk makes the first message the parent of everything posted to the thread without quoting a message
+		entry['reply_to'] = None
+		entry['reply_to_you'] = False
+	if message.get('deleted'):
+		entry['message'] = None
+		entry['deleted'] = True
+	return entry
+
+
+async def _history_page(nc, token: str, last_known: int | None, thread_id: int | None = None) -> tuple[list, int | None]:
 	"""
 	Up to a page of messages older than last_known (the newest without it), newest first,
-	and the id to continue from, or None at the start of the conversation.
+	and the id to continue from, or None at the start of the conversation. With thread_id only messages of that thread.
 	"""
 	# noStatusUpdate: reading as the agent must not set the user's status to online
 	params = {'lookIntoFuture': 0, 'limit': TALK_PAGE_SIZE, 'noStatusUpdate': 1}
 	if last_known is not None:
 		params['lastKnownMessageId'] = last_known
+	if thread_id is not None:
+		params['threadId'] = thread_id
 	response = await nc_request(
 		nc, 'GET', f"{nc.app_cfg.endpoint}/ocs/v2.php/apps/spreed/api/v1/chat/{token}",
 		params=params, headers={'OCS-APIRequest': 'true', 'Accept': 'application/json'},
@@ -166,17 +204,21 @@ async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, i
 
 async def _messages_between(
 	nc, token: str, since: int | None, before: int | None, before_id: int | None, n_messages: int,
+	thread_id: int | None = None,
 ) -> tuple[list, int | None]:
 	"""
 	At most n_messages of the messages with since < timestamp < before and an id below before_id,
 	newest first, and the before_id to continue from if more may match, else None.
+	With thread_id only the replies in that thread, without its first message and system messages.
 	"""
 	messages = []
 	last_known = before_id
 	for _ in range(MAX_HISTORY_PAGES):
-		page, last_known = await _history_page(nc, token, last_known)
+		page, last_known = await _history_page(nc, token, last_known, thread_id)
 		reached_since = False
 		for message in page:
+			if thread_id is not None and (message['id'] == thread_id or message.get('systemMessage')):
+				continue
 			if since is not None and message['timestamp'] <= since:
 				# Talk orders by id, not by time, so the rest of the page is still checked
 				reached_since = True
@@ -373,32 +415,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 		else:
 			messages = await nc.talk.receive_messages(conversation, False, n_messages)
 
-		def to_dict(m):
-			parent = m.parent if isinstance(m.parent, dict) else {}
-			entry = {
-				'id': m.message_id,
-				'timestamp': m.timestamp,
-				'sent_at': datetime.fromtimestamp(m.timestamp, tz).isoformat(),
-				'actor': m.actor_display_name,
-				'actor_id': m.actor_id,
-				'by_you': is_user(m.actor_type, m.actor_id, user_id),
-				'message': resolve_mentions(m.message, m.message_parameters),
-				'mentions_you': mentions_user(m.message_parameters, user_id),
-				'reply_to': parent.get('actorDisplayName'),
-				'reply_to_you': is_user(parent.get('actorType'), parent.get('actorId'), user_id),
-				'is_replyable': m.is_replyable,
-				'reactions': m.reactions,
-			}
-			objects = shared_objects(m.message_parameters)
-			if objects:
-				entry['objects'] = objects
-			return entry
-
 		result = {
 			'conversation': conversation.display_name,
 			'type': type_name(conversation.conversation_type),
 			'you_are': user_id,
-			'messages': [to_dict(m) for m in messages],
+			'messages': [message_entry(m, user_id, tz) for m in messages],
 		}
 		if paged:
 			result['truncated'] = next_before_id is not None
@@ -441,6 +462,66 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'you_are': user_id,
 			'threads': [thread_summary(t, user_id, tz) for t in threads],
 		})
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def get_thread(conversation_name: str, thread_id: int, n_replies: int = 50, before_id: Optional[int] = None):
+		"""
+		Read one thread of a conversation in the Nextcloud Talk app: the message it started from and its replies, newest first.
+		Prefer this over list_messages_in_conversation for a thread, as that mixes the replies of all threads with the main chat.
+		In a group or public conversation, "you" in a message means the user only when mentions_you or reply_to_you is true.
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
+		:param thread_id: The id of the thread (obtainable via list_threads)
+		:param n_replies: The number of replies to return (at most 200)
+		:param before_id: Optional message id; only return replies older than it.
+			Pass next_before_id of a truncated result to get the next, older replies.
+		:return: the conversation name, the user's id (you_are), thread_id, title, reply_count: the number of replies in the whole thread,
+			first_message: the message the thread started from (null if it has expired), and replies.
+			first_message and each reply have:
+			id (needed for reactions and replies);
+			timestamp, and sent_at: the same time in the user's timezone;
+			actor and actor_id of the author; by_you: true if the user wrote it;
+			message: text with mentions shown as @name, null if it was deleted (deleted is then true);
+			mentions_you: true if it mentions the user or @all, "group" if it mentions a group or team, else false;
+			reply_to: display name of the author of the reply this one quotes, or null;
+			reply_to_you: true if it quotes a reply of the user;
+			objects: shared files, polls (type talk-poll), deck cards and locations with their ids, if any;
+			is_replyable and reactions.
+			truncated: true if there may be older replies than were returned, and next_before_id: the before_id to pass for them.
+		"""
+		conversation = await _get_conversation(conversation_name)
+		if conversation._raw_data.get('remoteServer'):
+			# Talk ignores the thread for these and would answer with the messages of the whole conversation
+			raise ValueError('Talk cannot read single threads of a conversation hosted on another server. Use list_messages_in_conversation instead.')
+		user_id = await nc.user
+		tz = profile_timezone(await user_timezone_async(nc)) or pytz.utc
+		try:
+			info = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/threads/{thread_id}')
+		except NextcloudException as e:
+			if e.status_code != 404:
+				raise
+			# Also the answer of Talk before 22, which has no threads, and to a user who is no longer a participant
+			raise ValueError(
+				f'No thread {thread_id} in this conversation. Call list_threads and pass a thread_id from there.'
+				' If that fails too, the server may not support threads, or you are no longer a participant.'
+			) from e
+		n_replies = min(max(n_replies, 1), TALK_PAGE_SIZE)
+		replies, next_before_id = await _messages_between(nc, conversation.token, None, None, before_id, n_replies, thread_id)
+		first = info.get('first')
+		result = {
+			'conversation': conversation.display_name,
+			'you_are': user_id,
+			'thread_id': thread_id,
+			'title': info['thread'].get('title'),
+			'reply_count': info['thread'].get('numReplies', 0),
+			'first_message': thread_message_entry(first, thread_id, user_id, tz) if first else None,
+			'replies': [thread_message_entry(m, thread_id, user_id, tz) for m in replies],
+			'truncated': next_before_id is not None,
+		}
+		if next_before_id is not None:
+			result['next_before_id'] = next_before_id
+		return json.dumps(result)
 
 	# --- Reactions ---
 
@@ -670,6 +751,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		send_message_to_conversation,
 		list_messages_in_conversation,
 		list_threads,
+		get_thread,
 		add_reaction,
 		remove_reaction,
 		list_reactions,
