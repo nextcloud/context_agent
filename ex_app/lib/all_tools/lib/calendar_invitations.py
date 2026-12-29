@@ -41,8 +41,9 @@ def pending_invitations(
 ) -> list[dict[str, Any]]:
 	"""The unanswered invitations in one calendar resource that take place within bounds.
 
-	A series the user has not answered is one invitation, reported with its next occurrence. Where only
-	single occurrences are unanswered, such as a moved one, each of them is an invitation.
+	A series the user has not answered is one invitation, reported with its next occurrence, and so is a
+	change to an occurrence and all following ones. Where only single occurrences are unanswered, such as
+	a moved one, each of them is an invitation.
 	"""
 	calendar = Calendar.from_ical(icalendar_text)
 	# Most events have no invitation to answer, and need no expansion to tell
@@ -54,7 +55,7 @@ def pending_invitations(
 	# The component without a RECURRENCE-ID holds the answer for the series as a whole
 	whole_event = any(component.get('RECURRENCE-ID') is None for component in pending)
 
-	invitations = []
+	occurrences = []
 	for component in recurring_ical_events.of(calendar, components=['VEVENT']).between(bounds.start, bounds.end):
 		if not _is_pending(component, addresses):
 			continue
@@ -62,13 +63,36 @@ def pending_invitations(
 		if event is None:
 			continue
 		invitation = {'uid': event.pop('_uid'), **event, 'organizer': _organizer(component)}
-		if not whole_event:
+		change = None if whole_event else _change_to_following(component)
+		if change is not None:
+			invitation['invited_to'] = 'this and all following occurrences'
+		elif not whole_event:
 			invitation['invited_to'] = 'only this occurrence'
 		elif 'recurrence' in invitation:
 			invitation['invited_to'] = 'the whole series'
+		occurrences.append((invitation, change))
+	occurrences.sort(key=lambda occurrence: event_sort_key(occurrence[0], bounds.start.tzinfo))
+
+	invitations = []
+	listed_changes = set()
+	for invitation, change in occurrences:
+		if change is not None:
+			if change in listed_changes:
+				continue
+			listed_changes.add(change)
 		invitations.append(invitation)
-	invitations.sort(key=lambda invitation: event_sort_key(invitation, bounds.start.tzinfo))
 	return invitations[:1] if whole_event else invitations
+
+
+def _change_to_following(component: Any) -> str | None:
+	"""Which change to an occurrence and all following ones the component comes from, if any.
+
+	Every occurrence such a change applies to carries the RECURRENCE-ID of the first one.
+	"""
+	recurrence_id = component.get('RECURRENCE-ID')
+	if recurrence_id is None or str(recurrence_id.params.get('RANGE') or '').upper() != 'THISANDFUTURE':
+		return None
+	return recurrence_id.dt.isoformat()
 
 
 def _is_pending(component: Any, addresses: set[str]) -> bool:

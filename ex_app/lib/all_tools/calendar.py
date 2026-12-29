@@ -301,9 +301,9 @@ async def get_tools(nc: AsyncNextcloudApp):
 		accepted. Covers events in the user's own calendars that are still going on or start within the next
 		370 days; earlier ones and events the user organizes are not listed.
 		:return: the total and the invitations, soonest first, at most 100: summary, start, end, location, calendar and
-			organizer (null if unknown). For a recurring event, invited_to says whether the whole series is
-			unanswered, listed once with its next occurrence, or only that occurrence. With all_day, end is the
-			day after the last day. With a warning in the result, some events could not be checked: do not
+			organizer (null if unknown). For a recurring event, invited_to says what is unanswered: the whole
+			series or an occurrence and all following ones, each listed once with the next occurrence, or only
+			that occurrence. With all_day, end is the day after the last day. With a warning in the result, some events could not be checked: do not
 			conclude that there are no other invitations.
 		"""
 		return await _pending_invitations(nc, datetime.now(timezone.utc))

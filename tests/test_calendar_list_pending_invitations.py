@@ -195,6 +195,19 @@ def test_a_moved_occurrence_of_an_accepted_series_is_its_own_invitation():
 	]
 
 
+def test_a_change_to_all_following_occurrences_is_one_invitation():
+	result = _list(_ics(
+		_vevent('weekly', _attendee('ACCEPTED'), 'RRULE:FREQ=WEEKLY;COUNT=6'),
+		_vevent('weekly', _attendee(), 'RECURRENCE-ID;RANGE=THISANDFUTURE:20270111T090000Z', start='20270111T140000Z'),
+		_vevent('weekly', _attendee(), 'RECURRENCE-ID:20270125T090000Z', start='20270126T080000Z'),
+	))
+	assert result['total'] == 2
+	assert [(i['start'], i['invited_to']) for i in result['invitations']] == [
+		('2027-01-11T14:00:00+00:00', 'this and all following occurrences'),
+		('2027-01-26T08:00:00+00:00', 'only this occurrence'),
+	]
+
+
 def test_an_invitation_to_a_single_occurrence_without_the_series_is_listed():
 	result = _list(_ics(_vevent('weekly', _attendee(), 'RECURRENCE-ID:20270111T090000Z', start='20270111T090000Z')))
 	assert [(i['start'], i['invited_to']) for i in result['invitations']] == [
