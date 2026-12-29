@@ -374,6 +374,12 @@ async def is_available(nc: AsyncNextcloudApp):
 
 async def _list_event_calendars(nc: AsyncNextcloudApp) -> tuple[list[CalendarCollection], int]:
     """Follow CalDAV principal discovery to the current user's event calendars."""
+    _, principal_xml = await _current_user_principal(nc)
+    return await _calendars_of_principal(nc, principal_xml)
+
+
+async def _current_user_principal(nc: AsyncNextcloudApp) -> tuple[str, str]:
+    """The href of the current user's DAV principal, and the properties it was asked for as XML."""
     principal_response = await nc_dav_request(
         nc,
         "PROPFIND",
@@ -382,23 +388,32 @@ async def _list_event_calendars(nc: AsyncNextcloudApp) -> tuple[list[CalendarCol
         data=current_user_principal_propfind_body(),
     )
     _require_success(principal_response, {207}, "current_user_principal")
-    principal_path = _same_origin_dav_path(nc, parse_current_user_principal(principal_response.text))
+    principal_href = parse_current_user_principal(principal_response.text)
 
     home_response = await nc_dav_request(
         nc,
         "PROPFIND",
-        principal_path,
+        _same_origin_dav_path(nc, principal_href),
         headers=_dav_headers("0"),
         data=principal_calendar_home_propfind_body(),
     )
     _require_success(home_response, {207}, "calendar_home")
-    home_path = _same_origin_dav_path(nc, parse_calendar_home(home_response.text))
+    return principal_href, home_response.text
 
+
+async def _calendars_of_principal(
+    nc: AsyncNextcloudApp,
+    principal_xml: str,
+    *,
+    subscriptions: bool = True,
+) -> tuple[list[CalendarCollection], int]:
+    """The event calendars in the principal's calendar home, with or without cached WebCal subscriptions."""
+    home_path = _same_origin_dav_path(nc, parse_calendar_home(principal_xml))
     calendars_response = await nc_dav_request(
         nc,
         "PROPFIND",
         home_path,
-        headers=_dav_headers("1"),
+        headers=_dav_headers("1", subscriptions=subscriptions),
         data=calendar_home_propfind_body(),
     )
     _require_success(calendars_response, {207}, "calendar_collections")
@@ -418,11 +433,11 @@ async def _calendar_report(nc: AsyncNextcloudApp, calendar: CalendarCollection, 
     return response.text
 
 
-def _dav_headers(depth: str) -> dict[str, str]:
+def _dav_headers(depth: str, *, subscriptions: bool = True) -> dict[str, str]:
     return {
         "Content-Type": "application/xml; charset=utf-8",
         "Depth": depth,
-        **WEBCAL_CACHING_HEADERS,
+        **(WEBCAL_CACHING_HEADERS if subscriptions else {}),
     }
 
 
