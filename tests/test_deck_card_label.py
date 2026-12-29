@@ -30,6 +30,10 @@ BOARD = {
 ROUTES = {
 	'/boards': [BOARD],
 	'/boards/5': BOARD,
+	'/boards/5/stacks': [
+		{'id': 1, 'title': 'To do', 'boardId': 5, 'cards': [{'id': 10}, {'id': 20}]},
+		{'id': 2, 'title': 'Done', 'boardId': 5},
+	],
 	'/boards/5/stacks/1': {'id': 1, 'title': 'To do', 'boardId': 5},
 	'/boards/5/stacks/2': {'id': 2, 'title': 'Done', 'boardId': 5},
 	'/boards/5/stacks/1/cards/10': {'id': 10, 'title': 'Fix login', 'stackId': 1},
@@ -41,6 +45,11 @@ ROUTES = {
 # who the current user may find in the share dialogs' autocomplete
 DIRECTORY = {'alice': 'Alice Liddell', 'alice2': 'Alice Other'}
 looked_up = []
+# the comments of card 10, newest first, on more than one page
+COMMENTS = [
+	{'id': str(number), 'message': f'Comment {number}', 'actorDisplayName': 'Bob Builder'}
+	for number in range(250, 0, -1)
+]
 
 
 class _FakeResponse:
@@ -62,6 +71,8 @@ class _FakeAdapter:
 
 async def _fake_ocs(method, path, params=None, **kwargs):
 	assert method == 'GET', f'a label must not change anything, got {method} {path}'
+	if path == '/ocs/v2.php/apps/deck/api/v1.0/cards/10/comments':
+		return COMMENTS[params['offset']:params['offset'] + params['limit']]
 	# the user API only answers admins about other accounts, so labels must not rely on it
 	assert path == '/ocs/v2.php/core/autocomplete/get', path
 	looked_up.append(params['search'])
@@ -69,7 +80,17 @@ async def _fake_ocs(method, path, params=None, **kwargs):
 
 
 def _tools():
-	nc = SimpleNamespace(
+	deck._card_radii.clear()
+
+	class _Nc(SimpleNamespace):
+		@property
+		def user(self):
+			async def _user():
+				return 'deck-label-test'
+
+			return _user()
+
+	nc = _Nc(
 		app_cfg=SimpleNamespace(endpoint='http://nc.test'),
 		_session=SimpleNamespace(adapter=_FakeAdapter()),
 		ocs=_fake_ocs,
@@ -153,6 +174,30 @@ def test_share_tools_name_the_board_and_the_user():
 	assert _label('unshare_board', board_id=5, user_id='bob') == {'board': 'Sprint 12', 'user': 'Bob Builder'}
 	assert _label('share_board', board_id=5, user_id='alice') == {'board': 'Sprint 12', 'user': 'Alice Liddell'}
 	assert _label('share_board', board_id=5, user_id='carol') == {'board': 'Sprint 12', 'user': 'carol'}
+
+
+def test_comment_tools_name_the_comment_and_its_card():
+	for name in ('update_card_comment', 'delete_card_comment'):
+		label = _label(name, card_id=10, comment_id=249, message='Something else')
+		assert label == {'comment': 'Comment 249', **CARD}, (name, label)
+		assert list(label) == ['comment', 'card', 'stack', 'board'], (name, label)
+
+
+def test_a_comment_is_found_on_a_later_page():
+	assert _label('delete_card_comment', card_id=10, comment_id=3) == {'comment': 'Comment 3', **CARD}
+
+
+def test_a_new_comment_names_the_card_and_what_it_answers():
+	assert _label('add_card_comment', card_id=10, message='Hi') == CARD
+	label = _label('add_card_comment', card_id=10, message='Hi', parent_id=7)
+	assert label == {'comment': 'Comment 7', 'author': 'Bob Builder', **CARD}, label
+
+
+def test_unknown_comment_or_card_gives_no_label():
+	assert _label('delete_card_comment', card_id=10, comment_id=999) is None
+	assert _label('add_card_comment', card_id=99, message='Hi') is None
+	# the card has left the stack it was listed in
+	assert _label('add_card_comment', card_id=20, message='Hi') is None
 
 
 if __name__ == '__main__':
