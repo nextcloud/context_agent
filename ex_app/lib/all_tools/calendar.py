@@ -24,6 +24,7 @@ from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confi
 from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone, weekday_date
 from ex_app.lib.all_tools.lib.calendar_delete import (
 	ADDRESSES_PROPFIND,
+	TRASH_BIN_PROPFIND,
 	StoredEvent,
 	deletion_summary,
 	event_query,
@@ -32,6 +33,7 @@ from ex_app.lib.all_tools.lib.calendar_delete import (
 	parse_addresses,
 	parse_events,
 	people_told,
+	trash_bin_seconds,
 	without_occurrence,
 )
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
@@ -174,17 +176,21 @@ async def get_tools(nc: AsyncNextcloudApp):
 			displayname = entry.find('.//{DAV:}displayname')
 			if displayname is None or displayname.text != calendar_name:
 				continue
-			radius = ImpulseRadius.SELF
-			owner = entry.find('.//{DAV:}owner/{DAV:}href')
-			if owner is not None and (owner.text or '').rstrip('/').rsplit('/', 1)[-1] != user_id:
-				# Somebody else owns it, so they see whatever we put in it.
-				radius = max(radius, ImpulseRadius.INDIVIDUALS)
-			# <oc:invite> holds one <oc:user> per sharee, each with the principal it
-			# was shared to; an <oc:organizer> sibling is the owner, not a sharee.
-			for sharee in entry.findall('.//{http://owncloud.org/ns}invite/{http://owncloud.org/ns}user/{DAV:}href'):
-				radius = max(radius, principal_radius(sharee.text))
-			return radius
+			return entry_radius(entry, user_id)
 		raise ValueError(f'No calendar named {calendar_name!r}')
+
+	def entry_radius(entry, user_id):
+		"""Who can reach the calendar this CALENDAR_PROPFIND response entry describes."""
+		radius = ImpulseRadius.SELF
+		owner = entry.find('.//{DAV:}owner/{DAV:}href')
+		if owner is not None and (owner.text or '').rstrip('/').rsplit('/', 1)[-1] != user_id:
+			# Somebody else owns it, so they see whatever we put in it.
+			radius = max(radius, ImpulseRadius.INDIVIDUALS)
+		# <oc:invite> holds one <oc:user> per sharee, each with the principal it
+		# was shared to; an <oc:organizer> sibling is the owner, not a sharee.
+		for sharee in entry.findall('.//{http://owncloud.org/ns}invite/{http://owncloud.org/ns}user/{DAV:}href'):
+			radius = max(radius, principal_radius(sharee.text))
+		return radius
 
 	async def event_radius(calendar_name, attendees=None):
 		"""An event reaches its attendees, plus whoever else can see the calendar."""
@@ -212,13 +218,13 @@ async def get_tools(nc: AsyncNextcloudApp):
 			raise Exception(f'Calendar request {method} failed (HTTP {response.status_code})')
 		return response
 
-	async def stored_event(calendar_name, event_uid) -> tuple[StoredEvent, set[str] | None]:
-		"""The event, and the addresses of whoever owns the calendar if that is the user."""
+	async def stored_event(calendar_name, event_uid) -> tuple[StoredEvent, set[str] | None, ImpulseRadius]:
+		"""The event, the addresses of whoever owns its calendar if that is the user, and who can reach that calendar."""
 		user_id = await nc.user
 		response = await dav(
 			'PROPFIND', f'/calendars/{quote(user_id)}/', 207, CALENDAR_PROPFIND, Depth='1',
 		)
-		events, owned = [], True
+		events, owned, radius = [], True, ImpulseRadius.SELF
 		found_calendar = False
 		for entry in ET.fromstring(response.text).findall('{DAV:}response'):
 			if entry.findtext('.//{DAV:}displayname') != calendar_name:
@@ -230,6 +236,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 				events.extend(found)
 				owner = entry.findtext('.//{DAV:}owner/{DAV:}href') or ''
 				owned = unquote(owner).rstrip('/').rsplit('/', 1)[-1] == user_id
+				radius = entry_radius(entry, user_id)
 		if not found_calendar:
 			raise ValueError(f'No calendar named {calendar_name!r}; list_calendars has the names')
 		if not events:
@@ -237,33 +244,39 @@ async def get_tools(nc: AsyncNextcloudApp):
 		if len(events) > 1:
 			raise ValueError(f'Several calendars named {calendar_name!r} have this event; it has to be deleted in the Calendar app')
 		if not owned:
-			return events[0], None
+			return events[0], None, radius
 		principal = await dav(
 			'PROPFIND', f'/principals/users/{quote(user_id)}/', 207, ADDRESSES_PROPFIND, Depth='0',
 		)
-		return events[0], parse_addresses(principal.text)
+		return events[0], parse_addresses(principal.text), radius
 
-	async def told_about_deletion(calendar_name, event_uid) -> list[str]:
-		return people_told(*await stored_event(calendar_name, event_uid))
+	async def keeps_deleted_events() -> bool:
+		"""Whether deleted events go to the calendar trash bin, which the admin can turn off by keeping them 0 seconds."""
+		response = await nc_dav_request(
+			nc, 'PROPFIND', f'/calendars/{quote(await nc.user)}/trashbin/',
+			headers={'Content-Type': 'application/xml; charset=utf-8', 'Depth': '0'}, data=TRASH_BIN_PROPFIND,
+		)
+		return response.status_code == 207 and trash_bin_seconds(response.text) > 0
 
 	async def delete_event_radius(calendar_name, event_uid):
 		"""Whoever can see the calendar loses the event, and whoever is told about it gets an email."""
-		if await told_about_deletion(calendar_name, event_uid):
-			return ImpulseRadius.EXTERNAL
-		return await calendar_radius(calendar_name)
+		event, addresses, radius = await stored_event(calendar_name, event_uid)
+		return ImpulseRadius.EXTERNAL if people_told(event, addresses) else radius
 
 	async def delete_event_reversibility(calendar_name, event_uid, occurrence_start=None):
 		"""The calendar trash bin keeps a deleted event, but not an occurrence taken out of a series.
 		Cancellations and declines cannot be unsent."""
-		if occurrence_start or await told_about_deletion(calendar_name, event_uid):
+		event, addresses, _ = await stored_event(calendar_name, event_uid)
+		if occurrence_start or people_told(event, addresses) or not await keeps_deleted_events():
 			return Reversibility.IRREVERSIBLE
 		return Reversibility.RECOVERABLE
 
 	async def delete_event_size(calendar_name, event_uid):
-		return 1 + len(await told_about_deletion(calendar_name, event_uid))
+		event, addresses, _ = await stored_event(calendar_name, event_uid)
+		return 1 + len(people_told(event, addresses))
 
 	async def delete_event_label(calendar_name, event_uid, occurrence_start=None):
-		event, addresses = await stored_event(calendar_name, event_uid)
+		event, addresses, _ = await stored_event(calendar_name, event_uid)
 		what = find_occurrence(event, occurrence_start) if occurrence_start else event.main
 		start = what['DTSTART'].dt
 		# Ahead of the title, as a long one is cut
@@ -430,7 +443,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		if occurrence_start and whole_series:
 			raise ValueError('Pass either occurrence_start or whole_series, not both')
-		event, addresses = await stored_event(calendar_name, event_uid)
+		event, addresses, _ = await stored_event(calendar_name, event_uid)
 		recurring = event.recurring
 		if recurring and not occurrence_start and not whole_series:
 			raise ValueError(
@@ -446,6 +459,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			title = deleted.get('SUMMARY', title)
 			if recurring:
 				remaining = without_occurrence(event, deleted, addresses is None or is_organizer(event, addresses) or not told)
+		restorable = remaining is None and await keeps_deleted_events()
 		path = _same_origin_dav_path(nc, event.href)
 		# Only the version looked at here, not one changed since
 		if remaining is not None:
@@ -455,7 +469,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 		return deletion_summary(
 			title, weekday_date(deleted['DTSTART'].dt), whole_series=recurring and whole_series,
-			occurrence=remaining is not None, told=told,
+			occurrence=remaining is not None, restorable=restorable, told=told,
 			organizer=is_organizer(event, addresses) if addresses is not None else None,
 		)
 

@@ -55,8 +55,9 @@ def _ics(*vevents):
 class _FakeNc:
 	"""calendars: (display name, uri, owner principal, {file: ics})"""
 
-	def __init__(self, *calendars, write_status=204):
+	def __init__(self, *calendars, write_status=204, trash_seconds=2592000):
 		self.calendars = calendars
+		self.trash_seconds = trash_seconds
 		self.write_status = write_status
 		self.writes = []
 		self.app_cfg = SimpleNamespace(endpoint='http://nc/cloud')
@@ -76,6 +77,11 @@ class _FakeNc:
 			responses = [(MINE, (
 				f'<c:calendar-user-address-set><d:href>mailto:me@example.net</d:href><d:href>{MINE}</d:href>'
 				'</c:calendar-user-address-set>'
+			))]
+		elif path == '/calendars/me/trashbin/':
+			responses = [(f'{DAV}{path}', (
+				'<x1:trash-bin-retention-duration xmlns:x1="http://nextcloud.com/ns">'
+				f'{self.trash_seconds}</x1:trash-bin-retention-duration>'
 			))]
 		elif method == 'PROPFIND':
 			assert path == '/calendars/me/', url
@@ -253,6 +259,25 @@ def test_a_calendar_somebody_else_owns_counts_everybody_involved():
 	assert _classify(nc) == (ImpulseRadius.EXTERNAL, Reversibility.IRREVERSIBLE, 4, True)
 	assert 'may send a message' in _call(nc)
 	assert _classify(_with(_vevent(), owner=ALICES))[0] == ImpulseRadius.INDIVIDUALS
+
+
+def test_the_calendar_holding_the_event_counts_not_another_of_the_same_name():
+	nc = _FakeNc(('Work', 'mine', MINE, {}), ('Work', 'alices', ALICES, {'e.ics': _ics(_vevent())}))
+	assert _classify(nc)[0] == ImpulseRadius.INDIVIDUALS
+
+
+def test_without_a_trash_bin_a_deletion_is_permanent():
+	nc = _with(_vevent(), trash_seconds=0)
+	assert _classify(nc) == (ImpulseRadius.SELF, Reversibility.IRREVERSIBLE, 1, True)
+	assert _call(nc) == 'Deleted the event "Sync" on Monday, 2027-01-11. It cannot be restored: this server does not keep deleted events.'
+
+
+def test_the_organizer_is_told_when_a_changed_occurrence_goes_with_a_declined_series():
+	declined = [line.replace('ACCEPTED', 'DECLINED') for line in BY_ALICE]
+	changed = _vevent(*declined, 'RECURRENCE-ID;TZID=Europe/Berlin:20270118T090000', start='20270119T140000')
+	nc = _with(_vevent(*declined, WEEKLY), changed)
+	assert _classify(nc, whole_series=True)[:2] == (ImpulseRadius.EXTERNAL, Reversibility.IRREVERSIBLE)
+	assert _call(nc, whole_series=True).endswith('The server sends a decline to alice@example.net.')
 
 
 def test_the_confirmation_names_the_event_and_who_is_told():

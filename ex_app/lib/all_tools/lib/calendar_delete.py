@@ -25,6 +25,11 @@ ADDRESSES_PROPFIND = (
 	'<d:prop><c:calendar-user-address-set/></d:prop></d:propfind>'
 )
 
+TRASH_BIN_PROPFIND = (
+	f'<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="{DAV_NAMESPACE}" xmlns:nc="http://nextcloud.com/ns">'
+	'<d:prop><nc:trash-bin-retention-duration/></d:prop></d:propfind>'
+)
+
 
 @dataclass(frozen=True)
 class StoredEvent:
@@ -80,6 +85,13 @@ def parse_addresses(xml_text: str) -> set[str]:
 	_check_xml_size(xml_text)
 	hrefs = _parse_xml(xml_text).iterfind('.//c:calendar-user-address-set/d:href', NAMESPACES)
 	return {_normalized(href.text) for href in hrefs if href.text and href.text.strip()}
+
+
+def trash_bin_seconds(xml_text: str) -> int:
+	"""How long the calendar trash bin keeps a deleted event; 0 when it does not, or the server does not say."""
+	_check_xml_size(xml_text)
+	text = _parse_xml(xml_text).findtext('.//{http://nextcloud.com/ns}trash-bin-retention-duration', '').strip()
+	return int(text) if text.isdigit() else 0
 
 
 def find_occurrence(event: StoredEvent, occurrence_start: str) -> Any:
@@ -167,6 +179,7 @@ def people_told(event: StoredEvent, owner_addresses: set[str] | None) -> list[st
 	addresses are not known (None), anybody involved may be told.
 	"""
 	told = {}
+	cancelled = all(str(component.get('STATUS') or '').upper() == 'CANCELLED' for component in event.components)
 	for component in event.components:
 		organizer = component.get('ORGANIZER')
 		if organizer is None:
@@ -179,17 +192,18 @@ def people_told(event: StoredEvent, owner_addresses: set[str] | None) -> list[st
 			people = [attendee for attendee in attendees if _normalized(attendee) not in owner_addresses]
 		else:
 			own = [attendee for attendee in attendees if _normalized(attendee) in owner_addresses]
-			cancelled = str(component.get('STATUS') or '').upper() == 'CANCELLED'
-			# Who declined already has nothing more to say, and a cancelled event needs no answer
-			answered = all(str(attendee.params.get('PARTSTAT') or '').upper() == 'DECLINED' for attendee in own)
-			people = [] if cancelled or answered else [organizer]
+			declined = all(str(attendee.params.get('PARTSTAT') or '').upper() == 'DECLINED' for attendee in own)
+			# Who declined already has nothing more to say, and a cancelled event needs no answer. But the
+			# server sends one for every changed occurrence that goes, whatever the answer to it was.
+			changed_occurrence = component.get('RECURRENCE-ID') is not None
+			people = [organizer] if own and not cancelled and (changed_occurrence or not declined) else []
 		for person in people:
 			told.setdefault(_normalized(person), _email(person))
 	return list(told.values())
 
 
 def deletion_summary(
-	title: str, day: str, *, whole_series: bool, occurrence: bool, told: list[str], organizer: bool | None,
+	title: str, day: str, *, whole_series: bool, occurrence: bool, restorable: bool, told: list[str], organizer: bool | None,
 ) -> str:
 	"""What was deleted and who hears about it, for the model to tell the user.
 
@@ -197,10 +211,12 @@ def deletion_summary(
 	"""
 	if occurrence:
 		summary = f'Deleted the occurrence of "{title}" on {day}; the rest of the series stays.'
-	elif whole_series:
-		summary = f'Deleted the whole series "{title}", which started on {day}. The calendar trash bin keeps it for a while.'
 	else:
-		summary = f'Deleted the event "{title}" on {day}. The calendar trash bin keeps it for a while.'
+		what = f'the whole series "{title}", which started' if whole_series else f'the event "{title}"'
+		kept = 'The calendar trash bin keeps it for a while.' if restorable else (
+			'It cannot be restored: this server does not keep deleted events.'
+		)
+		summary = f'Deleted {what} on {day}. {kept}'
 	if told:
 		names = ', '.join(told)
 		if organizer is None:
