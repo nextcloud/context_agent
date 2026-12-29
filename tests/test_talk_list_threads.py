@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nc_py_api._exceptions import NextcloudExceptionNotFound  # noqa: E402
+from nc_py_api import NextcloudException  # noqa: E402
 from nc_py_api.talk import Conversation, ConversationType  # noqa: E402
 
 from ex_app.lib.all_tools import talk  # noqa: E402
@@ -79,12 +79,12 @@ class _FakeTalk:
 class _FakeAsyncNc:
 	talk = _FakeTalk()
 
-	def __init__(self, threads=RECENT, profile_timezone='Europe/Berlin', missing_route=False):
+	def __init__(self, threads=RECENT, profile_timezone='Europe/Berlin', error_status=None):
 		# A user per instance, so the per-user timezone cache does not carry over between tests
 		self.user_id = f'threads-test-{next(_users)}'
 		self.threads = threads
 		self.profile_timezone = profile_timezone
-		self.missing_route = missing_route
+		self.error_status = error_status
 		self.calls = []
 
 	@property
@@ -99,8 +99,9 @@ class _FakeAsyncNc:
 		self.calls.append((method, path, params))
 		if (method, path) != ('GET', THREADS):
 			raise AssertionError(f'unexpected OCS call {method} {path}')
-		if self.missing_route:
-			raise NextcloudExceptionNotFound()
+		if self.error_status:
+			# nc_py_api raises its base exception for an HTTP 404, not NextcloudExceptionNotFound
+			raise NextcloudException(self.error_status)
 		# Messages by the user: the fake data calls them 'me'
 		return [_as_user(t, self.user_id) for t in self.threads]
 
@@ -194,11 +195,20 @@ def test_no_threads():
 
 def test_missing_threads_route_gives_a_clear_error():
 	try:
-		_run(_FakeAsyncNc(missing_route=True))
+		_run(_FakeAsyncNc(error_status=404))
 	except ValueError as e:
 		assert 'may not support threads' in str(e), e
 	else:
 		raise AssertionError('expected a ValueError when Talk has no threads route')
+
+
+def test_other_errors_are_not_taken_for_missing_threads():
+	try:
+		_run(_FakeAsyncNc(error_status=500))
+	except NextcloudException as e:
+		assert e.status_code == 500
+	else:
+		raise AssertionError('expected the NextcloudException')
 
 
 def test_unknown_conversation_fails_without_a_request():
