@@ -178,7 +178,7 @@ def test_files_that_cannot_be_searched_say_why():
 	assert 'image/png, which has no text to search' in _find(nc, '/photo.png')
 	huge = _find(nc, '/huge.txt')
 	limit = files_lib.SEARCH_MAX_FILE_SIZE
-	assert huge.endswith(f'it is larger than the limit of {limit} bytes. {files_lib.SEARCH_NO_OTHER_WAY}'), huge
+	assert huge.endswith(f'it is larger than the limit of {limit} bytes. {files_lib.SEARCH_ONLY_BEGINNING}'), huge
 	assert f'its text is larger than the limit of {files_lib.SEARCH_MAX_FILE_SIZE} bytes. ' in _find(nc, '/huge.pdf')
 	assert 'get_file_tree' in _find(nc, '/Projects')
 	assert nc.downloaded == [], nc.downloaded

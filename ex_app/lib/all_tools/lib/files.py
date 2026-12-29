@@ -4,7 +4,7 @@ import asyncio
 import re
 import xml.etree.ElementTree as ET
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from urllib.parse import quote, unquote, urlparse
 
 from nc_py_api import AsyncNextcloudApp
@@ -41,10 +41,13 @@ SEARCH_FILE_TIMEOUT = 60
 SEARCH_MIN_TEXT_LENGTH = 2
 # Without it the model tries every other tool that might read the file
 SEARCH_NO_OTHER_WAY = 'The other tools cannot read it either, so tell the user.'
+# For a file too large to search: get_file_content reads lines up to the same limit
+SEARCH_ONLY_BEGINNING = 'Only its beginning can be read, with get_file_content from_line and to_line.'
 # Added to the "too large" errors, so the model knows what to do next
-SEARCH_INSTEAD = 'Find lines in it with find_text_in_file instead.'
+_READ_A_PART = 'Read a part of it with get_file_content from_line and to_line, or find lines in it with find_text_in_file'
+SEARCH_INSTEAD = f'{_READ_A_PART}.'
 # For a file read by its link: the error is followed by the node info, which has the path
-SEARCH_BY_ID_INSTEAD = 'Find lines in it with find_text_in_file, by the path in the node info below'
+SEARCH_BY_ID_INSTEAD = f'{_READ_A_PART}, by the path in the node info below'
 
 # Match only against the path of the URL. The path must end with the file ID. Thus a
 # `/f/<digits>` part in the middle of a path or in the query string is not a file link.
@@ -384,7 +387,7 @@ async def _read_searchable_text(nc: AsyncNextcloudApp, node: FsNode) -> str:
 		text = await parse_file_text(nc, file_id=node.info.fileid)
 		if len(text.encode('utf-8')) > SEARCH_MAX_FILE_SIZE:
 			raise RuntimeError(
-				f'its text is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_NO_OTHER_WAY}'
+				f'its text is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_ONLY_BEGINNING}'
 			)
 	else:
 		text_like = any(t in node.info.mimetype for t in TEXT_LIKE_MIMETYPE_PARTS)
@@ -392,7 +395,7 @@ async def _read_searchable_text(nc: AsyncNextcloudApp, node: FsNode) -> str:
 		if not text_like and node.info.mimetype != 'application/octet-stream':
 			raise RuntimeError(f'it is of content type {node.info.mimetype}, which has no text to search')
 		if node.info.content_length > SEARCH_MAX_FILE_SIZE:
-			raise RuntimeError(f'it is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_NO_OTHER_WAY}')
+			raise RuntimeError(f'it is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_ONLY_BEGINNING}')
 		content = await AsyncFilesAPI(nc._session).download(node)
 		if text_like:
 			text = content.decode('utf-8', errors='replace')
@@ -440,6 +443,88 @@ def _lines(text: str) -> Iterator[str]:
 			end = len(text)
 		yield text[start:end].removesuffix('\r')
 		start = end + 1
+
+
+async def chunks_of(data: bytes, size: int = 65536) -> AsyncIterator[bytes]:
+	"""Bytes already in memory, in the chunks a download comes in."""
+	for start in range(0, len(data), size):
+		yield data[start:start + size]
+
+
+async def _has_more(chunks: AsyncIterator[bytes]) -> bool:
+	async for chunk in chunks:
+		if chunk:
+			return True
+	return False
+
+
+async def read_lines(chunks: AsyncIterator[bytes], from_line: int, to_line: int | None) -> tuple[bytes, int, bool]:
+	"""Lines from_line to to_line of a file, counted from 1 and both included, read as it streams in.
+
+	Lines end at a line feed, so the numbers are those of find_text_in_file. Reading stops after
+	to_line, and the part ends early with its last whole line once it would be larger than
+	MAX_FILE_SIZE. Returns the part, the number of its last line and whether more lines follow;
+	for an empty part the number of lines in the file.
+	"""
+	line = 1
+	part = bytearray()
+	line_start = 0  # where the current line begins in part
+	in_line = False  # whether the current line has begun
+	read = 0
+	async for chunk in chunks:
+		read += len(chunk)
+		if read > SEARCH_MAX_FILE_SIZE:
+			raise RuntimeError(f'only its first {SEARCH_MAX_FILE_SIZE} bytes can be read, up to about line {line}')
+		pos = 0
+		while pos < len(chunk):
+			newline = chunk.find(b'\n', pos)
+			end = len(chunk) if newline == -1 else newline + 1
+			if line >= from_line:
+				part += chunk[pos:end]
+				if len(part) > MAX_FILE_SIZE:
+					if line == from_line:
+						raise RuntimeError(
+							f'line {line} alone is larger than the limit of {MAX_FILE_SIZE} bytes. '
+							'Find a text in it with find_text_in_file, which shows the part around a match'
+						)
+					return bytes(part[:line_start]), line - 1, True
+			pos = end
+			in_line = newline == -1
+			if not in_line:
+				line += 1
+				line_start = len(part)
+				if to_line is not None and line > to_line:
+					return bytes(part), to_line, pos < len(chunk) or await _has_more(chunks)
+	return bytes(part), line if in_line else line - 1, False
+
+
+async def read_part(chunks: AsyncIterator[bytes], from_line: int, to_line: int | None) -> tuple[bytes, int, int, bool]:
+	"""read_lines, where a negative from_line counts from the end, -3 for the last 3 lines.
+
+	Returns the first line too. From the end the whole file is read, so it must be within
+	SEARCH_MAX_FILE_SIZE.
+	"""
+	if from_line > 0:
+		part, last_line, more = await read_lines(chunks, from_line, to_line)
+		return part, from_line, last_line, more
+	data = bytearray()
+	async for chunk in chunks:
+		data += chunk
+		if len(data) > SEARCH_MAX_FILE_SIZE:
+			raise RuntimeError(f'it is too large to count its lines from the end, over {SEARCH_MAX_FILE_SIZE} bytes')
+	lines = data.count(b'\n') + (1 if data and not data.endswith(b'\n') else 0)
+	from_line = max(1, lines + from_line + 1)
+	part, last_line, more = await read_lines(chunks_of(data), from_line, None)
+	return part, from_line, last_line, more
+
+
+def format_lines(file_path: str, from_line: int, text: str, last_line: int, more: bool) -> str:
+	"""What read_lines found, for the model."""
+	if not text:
+		return f'The file has only {last_line} lines.' if last_line else 'The file is empty.'
+	after = f'the file goes on, read on from line {last_line + 1}' if more else 'the end of the file'
+	text = text.removesuffix('\n')
+	return f'Lines {from_line} to {last_line} of {file_path}:\n{text}\n({after})'
 
 
 def _matching_lines(text: str, needle: str, context_lines: int) -> tuple[list[str], int, int]:
