@@ -337,13 +337,23 @@ def test_the_organizer_is_told_when_a_changed_occurrence_goes_with_a_declined_se
 
 def test_the_confirmation_names_the_event_and_who_is_told():
 	assert _label(_with(_vevent(*BY_ALICE))) == {
-		'event': 'Monday, 2027-01-11: Sync', 'recipients': ['alice@example.net'],
+		'event': 'Monday, 2027-01-11, 9:00 AM (Europe/Berlin): Sync', 'recipients': ['alice@example.net'],
 	}
-	assert _label(_with(_vevent(WEEKLY)), whole_series=True)['event'] == 'Monday, 2027-01-11, the whole series: Sync'
+	assert _label(_with(_vevent(WEEKLY)), whole_series=True)['event'] == 'Monday, 2027-01-11, 9:00 AM (Europe/Berlin), the whole series: Sync'
 	assert _label(_with(_vevent(WEEKLY)), occurrence_start='2027-01-18')['event'] == (
-		'Monday, 2027-01-18, only this occurrence: Sync')
+		'Monday, 2027-01-18, 9:00 AM (Europe/Berlin), only this occurrence: Sync')
 	# Refused once confirmed, so it does not claim a choice nobody made
-	assert _label(_with(_vevent(WEEKLY)))['event'] == 'Monday, 2027-01-11, recurring event: Sync'
+	assert _label(_with(_vevent(WEEKLY)))['event'] == 'Monday, 2027-01-11, 9:00 AM (Europe/Berlin), recurring event: Sync'
+
+
+def test_the_confirmation_tells_events_of_one_day_apart():
+	assert _label(_with(_vevent(start='20270111T150000')))['event'] == 'Monday, 2027-01-11, 3:00 PM (Europe/Berlin): Sync'
+	floating = _vevent().replace(';TZID=Europe/Berlin', '')
+	assert _label(_with(floating))['event'] == 'Monday, 2027-01-11, 9:00 AM: Sync'
+	utc = floating.replace('T090000', 'T090000Z')
+	assert _label(_with(utc))['event'] == 'Monday, 2027-01-11, 9:00 AM (UTC): Sync'
+	all_day = _vevent(start='20270111').replace('DTSTART;TZID=Europe/Berlin', 'DTSTART;VALUE=DATE').replace('PT1H', 'P1D')
+	assert _label(_with(all_day))['event'] == 'Monday, 2027-01-11: Sync'
 
 
 if __name__ == '__main__':

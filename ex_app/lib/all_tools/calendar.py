@@ -35,6 +35,7 @@ from ex_app.lib.all_tools.lib.calendar_search import (
 	MAX_RESULT_LIMIT,
 	CalendarCollection,
 	SearchBounds,
+	_timezone_name,
 	calendar_query_body,
 	event_sort_key,
 	parse_calendar_data,
@@ -378,13 +379,18 @@ async def get_tools(nc: AsyncNextcloudApp):
 		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		what = find_occurrence(event, occurrence_start) if occurrence_start else event.main
 		start = what['DTSTART'].dt
+		# Two events on one day can have the same title
+		clock = ''
+		if isinstance(start, datetime):
+			timezone_name = _timezone_name(what, start) if start.tzinfo else None
+			clock = f', {_clock(start)}' + (f' ({timezone_name})' if timezone_name else '')
 		# Ahead of the title, as a long one is cut
 		extent = ''
 		if event.recurring:
 			# Without a choice the call is refused, so the card must not say that the series goes
 			extent = ', only this occurrence' if occurrence_start else ', the whole series' if whole_series else ', recurring event'
 		return {
-			'event': f"{weekday_date(start)}{extent}: {what.get('SUMMARY', '')}",
+			'event': f"{weekday_date(start)}{clock}{extent}: {what.get('SUMMARY', '')}",
 			'recipients': people_told(event, addresses),
 		}
 
