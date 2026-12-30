@@ -237,6 +237,9 @@ def test_unknown_calendars_and_events_are_named():
 def test_an_event_changed_meanwhile_or_in_a_read_only_calendar_is_reported():
 	assert 'changed in the meantime' in _error(_with(_vevent(), write_status=412))
 	assert 'not allowed' in _error(_with(_vevent(), write_status=403))
+	# what Nextcloud answers in a calendar shared read-only
+	assert 'not allowed' in _error(_with(_vevent(), owner=ALICES, write_status=404))
+	assert 'not allowed' in _error(_with(_vevent(WEEKLY), owner=ALICES, write_status=404), occurrence_start='2027-01-18')
 
 
 def test_an_event_changed_since_it_was_looked_up_is_neither_shown_nor_deleted():

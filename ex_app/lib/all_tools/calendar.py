@@ -309,6 +309,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 			raise ValueError('The event was changed in the meantime, nothing was deleted. Look it up again.')
 		if response.status_code == 403:
 			raise ValueError('The user is not allowed to change this calendar, nothing was deleted.')
+		if response.status_code == 404 and method in ('PUT', 'DELETE'):
+			# The server answers this, not 403, in a calendar somebody else shared read-only
+			raise ValueError(
+				'Nothing was deleted: the user is not allowed to change this calendar, or the event was deleted in the meantime.'
+			)
 		if response.status_code != expected:
 			raise Exception(f'Calendar request {method} failed (HTTP {response.status_code})')
 		return response
