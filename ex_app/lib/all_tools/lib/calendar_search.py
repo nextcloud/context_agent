@@ -45,6 +45,8 @@ NAMESPACES = {"d": DAV_NAMESPACE, "c": CALDAV_NAMESPACE}
 class CalendarCollection:
     name: str
     href: str
+    # DAV principal of the user the calendar belongs to, if the server said so.
+    owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -161,7 +163,8 @@ def parse_calendar_collections(xml_text: str) -> tuple[list[CalendarCollection],
                     continue
             name = prop.findtext("d:displayname", default="", namespaces=NAMESPACES).strip()
             if href and name:
-                calendars.append(CalendarCollection(name=name, href=href))
+                owner = prop.findtext("d:owner/d:href", default="", namespaces=NAMESPACES).strip()
+                calendars.append(CalendarCollection(name=name, href=href, owner=owner))
         if not response_succeeded:
             failed_responses += 1
     return calendars, failed_responses
@@ -660,6 +663,7 @@ def calendar_home_propfind_body() -> str:
 <d:propfind xmlns:d="{DAV_NAMESPACE}" xmlns:c="{CALDAV_NAMESPACE}">
   <d:prop>
     <d:displayname />
+    <d:owner />
     <d:resourcetype />
     <c:supported-calendar-component-set />
   </d:prop>
@@ -680,6 +684,7 @@ def principal_calendar_home_propfind_body() -> str:
 <d:propfind xmlns:d="{DAV_NAMESPACE}" xmlns:c="{CALDAV_NAMESPACE}">
   <d:prop>
     <c:calendar-home-set />
+    <c:calendar-user-address-set />
   </d:prop>
 </d:propfind>"""
 

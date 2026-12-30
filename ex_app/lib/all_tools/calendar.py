@@ -7,6 +7,7 @@ import uuid
 from datetime import date, datetime, timezone, timedelta
 from typing import Optional
 from urllib.parse import quote, unquote
+from zoneinfo import ZoneInfo
 
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
@@ -18,10 +19,27 @@ from nc_py_api import AsyncNextcloudApp
 import xml.etree.ElementTree as ET
 import vobject
 
-from ex_app.lib.all_tools.calendar_advanced_search import _same_origin_dav_path
+from ex_app.lib.all_tools.calendar_advanced_search import (
+	MAX_CONCURRENT_CALENDAR_QUERIES,
+	_apply_calendar_limit,
+	_calendar_report,
+	_calendars_of_principal,
+	_current_user_principal,
+	_failure_entry,
+	_same_origin_dav_path,
+)
 from ex_app.lib.all_tools.lib.audience import principal_radius
+from ex_app.lib.all_tools.lib.calendar_invitations import normalized_address, parse_user_addresses, pending_invitations
+from ex_app.lib.all_tools.lib.calendar_search import (
+	MAX_RANGE_DAYS,
+	MAX_RESULT_LIMIT,
+	CalendarCollection,
+	SearchBounds,
+	calendar_query_body,
+	event_sort_key,
+	parse_calendar_data,
+)
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
-from ex_app.lib.all_tools.lib.tz import get_timezone, user_timezone, weekday_date
 from ex_app.lib.all_tools.lib.calendar_delete import (
 	ADDRESSES_PROPFIND,
 	TRASH_BIN_PROPFIND,
@@ -37,6 +55,7 @@ from ex_app.lib.all_tools.lib.calendar_delete import (
 	trash_bin_seconds,
 	without_occurrence,
 )
+from ex_app.lib.all_tools.lib.tz import get_timezone, profile_timezone, user_timezone, user_timezone_async, weekday_date
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 from ex_app.lib.nc_clients import sync_client
@@ -145,6 +164,79 @@ def _when(start: date | datetime, end: date | datetime, tz) -> str:
 	if start.date() == end.date():
 		return f"on {weekday_date(start)}, {_clock(start)} to {_clock(end)} ({tz.zone})"
 	return f"from {weekday_date(start)}, {_clock(start)} to {weekday_date(end)}, {_clock(end)} ({tz.zone})"
+
+
+def _invitations_in_response(
+	xml_text: str, calendar: CalendarCollection, bounds: SearchBounds, addresses: set[str],
+) -> tuple[list[dict], list[dict]]:
+	"""The unanswered invitations in a calendar's REPORT response, and what of it could not be read."""
+	resources, unreadable, truncated = parse_calendar_data(xml_text)
+	invitations = []
+	for resource in resources:
+		try:
+			invitations.extend(pending_invitations(resource.data, calendar.name, bounds, addresses))
+		except Exception:
+			# One malformed event must not hide the invitations next to it
+			unreadable += 1
+	failures = []
+	if unreadable:
+		failures.append({'calendar': calendar.name, 'error': 'Some events could not be read', 'count': unreadable})
+	if truncated:
+		failures.append({'calendar': calendar.name, 'error': 'The calendar has too many events to check all of them'})
+	return invitations, failures
+
+
+async def _pending_invitations(nc: AsyncNextcloudApp, now: datetime) -> dict:
+	# All-day events and those without a timezone take place in the user's
+	profile_tz = profile_timezone(await user_timezone_async(nc))
+	start = now.astimezone(ZoneInfo(profile_tz.zone) if profile_tz else timezone.utc)
+	bounds = SearchBounds(start=start, end=start + timedelta(days=MAX_RANGE_DAYS))
+	principal, principal_xml = await _current_user_principal(nc)
+	addresses = parse_user_addresses(principal_xml)
+	calendars, uninspected = await _calendars_of_principal(nc, principal_xml, subscriptions=False)
+	# Invitations are delivered to the user's own calendars. A calendar shared with the user can hold the
+	# organizer's copy of the same event, which is not the one the user answers.
+	calendars = [calendar for calendar in calendars if normalized_address(calendar.owner) == normalized_address(principal)]
+	calendars, limit_failure = _apply_calendar_limit(calendars)
+	failures = [limit_failure] if limit_failure else []
+	if uninspected:
+		failures.append({'error': 'Some calendars could not be inspected', 'count': uninspected})
+
+	# The server takes those events to be in UTC, so it is asked for a day more on either side
+	margin = timedelta(days=1)
+	query = calendar_query_body(SearchBounds(start=bounds.start - margin, end=bounds.end + margin))
+	semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALENDAR_QUERIES)
+
+	async def check(calendar):
+		async with semaphore:
+			try:
+				xml_text = await _calendar_report(nc, calendar, query)
+				# Parsing and expanding recurrences is synchronous
+				return await asyncio.to_thread(_invitations_in_response, xml_text, calendar, bounds, addresses)
+			except Exception as e:
+				return [], [{'calendar': calendar.name, **_failure_entry('calendar_query', e)}]
+
+	invitations = []
+	for found, failed in await asyncio.gather(*(check(calendar) for calendar in calendars)):
+		invitations.extend(found)
+		failures.extend(failed)
+	invitations.sort(key=lambda invitation: event_sort_key(invitation, bounds.start.tzinfo))
+
+	result = {
+		'checked_from': bounds.start.isoformat(timespec='seconds'),
+		'checked_until': bounds.end.isoformat(timespec='seconds'),
+		'total': len(invitations),
+		'invitations': invitations[:MAX_RESULT_LIMIT],
+	}
+	if failures:
+		result['failures'] = failures
+		result['warning'] = 'Not every event could be checked, so there may be more unanswered invitations.'
+	if not any(address.startswith('mailto:') for address in addresses):
+		result['note'] = (
+			'The user has no email address in their Nextcloud profile. Invitations go to email addresses,'
+			' so they cannot be recognized as addressed to the user.'
+		)
+	return result
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -303,6 +395,22 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:return: a comma-separated list of calendar names
 		"""
 		return await asyncio.to_thread(list_calendars_sync)
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def list_pending_invitations():
+		"""
+		List the event invitations the user has not answered yet: neither accepted, declined nor tentatively
+		accepted. Covers events in the user's own calendars that are still going on or start within the next
+		370 days; earlier ones and events the user organizes are not listed.
+		:return: the total and the invitations, soonest first, at most 100: summary, start, end, location, calendar and
+			organizer (null if unknown). For a recurring event, invited_to says what is unanswered: the whole
+			series or an occurrence and all following ones, each listed once with the next occurrence, or only
+			that occurrence. With all_day, end is the day after the last day. With a warning in the result, some events could not be checked: do not
+			conclude that there are no other invitations.
+		"""
+		return await _pending_invitations(nc, datetime.now(timezone.utc))
 
 	def schedule_event_sync(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None, recurrence_rule: Optional[str] = None):
 		# Parse date and times
@@ -636,7 +744,7 @@ END:VCALENDAR
 
 		return True
 
-	def list_tasks_sync(calendar_name: Optional[str] = None):
+	def list_tasks_sync(calendar_name: Optional[str] = None, include_completed: bool = False):
 		principal = ncSync.cal.principal()
 		calendars = principal.calendars()
 
@@ -648,7 +756,7 @@ END:VCALENDAR
 			calendars_to_check = calendars
 
 		for cal in calendars_to_check:
-			todos = cal.todos()
+			todos = cal.get_todos(include_completed=include_completed)
 			for todo in todos:
 				# Parse the todo data using ics library
 				try:
@@ -679,10 +787,10 @@ END:VCALENDAR
 		"""
 		List tasks from calendars. Can filter by calendar name and status.
 		:param calendar_name: Optional name of the calendar to list tasks from (obtainable via list_calendars). If not provided, lists from all calendars.
-		:param filter_status: Optional filter by status - one of: 'NEEDS-ACTION', 'COMPLETED', 'IN-PROCESS', 'CANCELLED'
+		:param filter_status: Optional filter by status - one of: 'NEEDS-ACTION', 'COMPLETED', 'IN-PROCESS', 'CANCELLED'. Completed tasks are only fetched when a filter is given.
 		:return: list of tasks with their details
 		"""
-		tasks = await asyncio.to_thread(list_tasks_sync, calendar_name)
+		tasks = await asyncio.to_thread(list_tasks_sync, calendar_name, filter_status is not None)
 
 		if filter_status:
 			tasks = [t for t in tasks if t.get('status') == filter_status]
@@ -694,7 +802,7 @@ END:VCALENDAR
 		calendars = principal.calendars()
 		calendar = {cal.name: cal for cal in calendars}[calendar_name]
 
-		todos = calendar.todos()
+		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
 			# Parse the todo data using ics library
 			try:
@@ -703,6 +811,10 @@ END:VCALENDAR
 
 				for ics_todo in parsed_cal.todos:
 					if ics_todo.uid == task_uid:
+						if ics_todo.status == 'COMPLETED':
+							# Already completed: keep the original completion timestamp
+							return True
+
 						# Mark as completed
 						ics_todo.status = 'COMPLETED'
 						ics_todo.completed = datetime.now(timezone.utc)
@@ -737,7 +849,7 @@ END:VCALENDAR
 		# resolve the timezone before the loop, so an invalid or missing one is reported instead of swallowed below
 		tz = pytz.timezone(get_timezone(timezone or user_timezone(ncSync))) if due_date else None
 
-		todos = calendar.todos()
+		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
 			# Parse the todo data using ics library
 			try:
@@ -799,7 +911,7 @@ END:VCALENDAR
 		calendars = principal.calendars()
 		calendar = {cal.name: cal for cal in calendars}[calendar_name]
 
-		todos = calendar.todos()
+		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
 			# Parse the todo data using ics library to find the right one
 			try:
@@ -833,6 +945,7 @@ END:VCALENDAR
 
 	return [
 		list_calendars,
+		list_pending_invitations,
 		schedule_event,
 		delete_event,
 		find_free_time_slot_in_calendar,
