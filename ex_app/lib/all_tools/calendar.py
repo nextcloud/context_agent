@@ -477,7 +477,7 @@ END:VCALENDAR
 
 		return True
 
-	def list_tasks_sync(calendar_name: Optional[str] = None):
+	def list_tasks_sync(calendar_name: Optional[str] = None, include_completed: bool = False):
 		principal = ncSync.cal.principal()
 		calendars = principal.calendars()
 
@@ -489,7 +489,7 @@ END:VCALENDAR
 			calendars_to_check = calendars
 
 		for cal in calendars_to_check:
-			todos = cal.todos()
+			todos = cal.get_todos(include_completed=include_completed)
 			for todo in todos:
 				# Parse the todo data using ics library
 				try:
@@ -520,10 +520,10 @@ END:VCALENDAR
 		"""
 		List tasks from calendars. Can filter by calendar name and status.
 		:param calendar_name: Optional name of the calendar to list tasks from (obtainable via list_calendars). If not provided, lists from all calendars.
-		:param filter_status: Optional filter by status - one of: 'NEEDS-ACTION', 'COMPLETED', 'IN-PROCESS', 'CANCELLED'
+		:param filter_status: Optional filter by status - one of: 'NEEDS-ACTION', 'COMPLETED', 'IN-PROCESS', 'CANCELLED'. Completed tasks are only fetched when a filter is given.
 		:return: list of tasks with their details
 		"""
-		tasks = await asyncio.to_thread(list_tasks_sync, calendar_name)
+		tasks = await asyncio.to_thread(list_tasks_sync, calendar_name, filter_status is not None)
 
 		if filter_status:
 			tasks = [t for t in tasks if t.get('status') == filter_status]
@@ -535,7 +535,7 @@ END:VCALENDAR
 		calendars = principal.calendars()
 		calendar = {cal.name: cal for cal in calendars}[calendar_name]
 
-		todos = calendar.todos()
+		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
 			# Parse the todo data using ics library
 			try:
@@ -544,6 +544,10 @@ END:VCALENDAR
 
 				for ics_todo in parsed_cal.todos:
 					if ics_todo.uid == task_uid:
+						if ics_todo.status == 'COMPLETED':
+							# Already completed: keep the original completion timestamp
+							return True
+
 						# Mark as completed
 						ics_todo.status = 'COMPLETED'
 						ics_todo.completed = datetime.now(timezone.utc)
@@ -578,7 +582,7 @@ END:VCALENDAR
 		# resolve the timezone before the loop, so an invalid or missing one is reported instead of swallowed below
 		tz = pytz.timezone(get_timezone(timezone or user_timezone(ncSync))) if due_date else None
 
-		todos = calendar.todos()
+		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
 			# Parse the todo data using ics library
 			try:
@@ -640,7 +644,7 @@ END:VCALENDAR
 		calendars = principal.calendars()
 		calendar = {cal.name: cal for cal in calendars}[calendar_name]
 
-		todos = calendar.todos()
+		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
 			# Parse the todo data using ics library to find the right one
 			try:
