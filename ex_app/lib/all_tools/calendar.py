@@ -374,14 +374,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		return 1 + len(people_told(event, addresses))
 
-	async def delete_event_label(calendar_name, event_uid, last_modified, occurrence_start=None):
+	async def delete_event_label(calendar_name, event_uid, last_modified, occurrence_start=None, whole_series=False):
 		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		what = find_occurrence(event, occurrence_start) if occurrence_start else event.main
 		start = what['DTSTART'].dt
 		# Ahead of the title, as a long one is cut
 		extent = ''
 		if event.recurring:
-			extent = ', only this occurrence' if occurrence_start else ', the whole series'
+			# Without a choice the call is refused, so the card must not say that the series goes
+			extent = ', only this occurrence' if occurrence_start else ', the whole series' if whole_series else ', recurring event'
 		return {
 			'event': f"{weekday_date(start)}{extent}: {what.get('SUMMARY', '')}",
 			'recipients': people_told(event, addresses),

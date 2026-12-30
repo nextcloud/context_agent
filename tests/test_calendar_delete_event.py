@@ -342,6 +342,8 @@ def test_the_confirmation_names_the_event_and_who_is_told():
 	assert _label(_with(_vevent(WEEKLY)), whole_series=True)['event'] == 'Monday, 2027-01-11, the whole series: Sync'
 	assert _label(_with(_vevent(WEEKLY)), occurrence_start='2027-01-18')['event'] == (
 		'Monday, 2027-01-18, only this occurrence: Sync')
+	# Refused once confirmed, so it does not claim a choice nobody made
+	assert _label(_with(_vevent(WEEKLY)))['event'] == 'Monday, 2027-01-11, recurring event: Sync'
 
 
 if __name__ == '__main__':
