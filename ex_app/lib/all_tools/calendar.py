@@ -744,13 +744,21 @@ END:VCALENDAR
 					# Without a master (a resource holding only exceptions) the first
 					# component still represents the series better than nothing
 					component = group['master'] or group['first']
-					due = component.get('due')
+					# .end is the explicit DUE or DTSTART + DURATION computed — a
+					# duration-based task has a deadline like any other. Malformed
+					# temporal data reads as no deadline rather than hiding the task
+					try:
+						end = component.end
+					except Exception:
+						end = None
 					task_data = {
 						'calendar': cal.name,
 						'summary': str(component.get('summary', '')),
 						'uid': uid,
-						'status': str(component.get('status', 'NEEDS-ACTION')),
-						'due': due.dt.isoformat() if due else None,
+						# status values are case-insensitive per RFC 5545 but the
+						# filter compares uppercase, so normalize on read
+						'status': str(component.get('status', 'NEEDS-ACTION')).upper(),
+						'due': end.isoformat() if end else None,
 						'priority': component.get('priority'),
 						'description': str(component.get('description', '')),
 					}

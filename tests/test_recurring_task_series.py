@@ -539,6 +539,41 @@ def test_list_tasks_falls_back_to_the_exception_without_a_master():
 	assert tasks[0]['status'] == 'COMPLETED'
 
 
+
+def test_list_tasks_computes_the_deadline_of_a_duration_based_task():
+	ics = (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		'BEGIN:VTODO\r\nUID:dur-1\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:two hours\r\nDTSTART:20261210T100000Z\r\nDURATION:PT2H\r\n'
+		'END:VTODO\r\nEND:VCALENDAR\r\n'
+	)
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(ics)]))
+	assert len(tasks) == 1
+	assert tasks[0]['due'] == '2026-12-10T12:00:00+00:00', tasks[0]['due']
+
+
+def test_list_tasks_reports_no_deadline_when_none_exists():
+	ics = (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		'BEGIN:VTODO\r\nUID:plain-1\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:no deadline\r\nEND:VTODO\r\nEND:VCALENDAR\r\n'
+	)
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(ics)]))
+	assert len(tasks) == 1
+	assert tasks[0]['due'] is None
+
+
+def test_list_tasks_normalizes_lowercase_status_values():
+	ics = (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		'BEGIN:VTODO\r\nUID:lower-1\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:stored lowercase\r\nSTATUS:completed\r\nEND:VTODO\r\nEND:VCALENDAR\r\n'
+	)
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(ics)]), include_completed=True)
+	assert len(tasks) == 1
+	assert tasks[0]['status'] == 'COMPLETED', tasks[0]['status']
+
+
 if __name__ == "__main__":
 	failed = 0
 	for name, fn in sorted(globals().items()):
