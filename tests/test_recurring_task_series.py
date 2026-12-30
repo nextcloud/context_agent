@@ -486,6 +486,59 @@ def test_rdate_period_does_not_block_the_edit():
 
 
 
+
+def _series_listing(master_first: bool) -> str:
+	master = (
+		'BEGIN:VTODO\r\nUID:series-9\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:Master title\r\nSTATUS:NEEDS-ACTION\r\nRRULE:FREQ=WEEKLY\r\n'
+		'DUE;TZID=Europe/Berlin:20261204T100000\r\nEND:VTODO\r\n'
+	)
+	exception = (
+		'BEGIN:VTODO\r\nUID:series-9\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:Master title\r\nSTATUS:COMPLETED\r\n'
+		'RECURRENCE-ID;TZID=Europe/Berlin:20261211T100000\r\n'
+		'DUE;TZID=Europe/Berlin:20261212T100000\r\nEND:VTODO\r\n'
+	)
+	parts = [master, exception] if master_first else [exception, master]
+	return (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		+ ''.join(parts)
+		+ 'END:VCALENDAR\r\n'
+	)
+
+
+def _list_tasks(calendar, *args, **kwargs):
+	return _sync_tool(calendar, "list_tasks", "list_tasks_sync")(*args, **kwargs)
+
+
+def test_list_tasks_reports_the_master_when_an_exception_follows_it():
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(_series_listing(master_first=True))]))
+	assert len(tasks) == 1
+	assert tasks[0]['status'] == 'NEEDS-ACTION', tasks[0]
+	assert tasks[0]['summary'] == 'Master title'
+	assert tasks[0]['due'].startswith('2026-12-04T10:00:00'), tasks[0]['due']
+
+
+def test_list_tasks_reports_the_master_when_it_follows_the_exception():
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(_series_listing(master_first=False))]))
+	assert len(tasks) == 1
+	assert tasks[0]['status'] == 'NEEDS-ACTION', tasks[0]
+	assert tasks[0]['due'].startswith('2026-12-04T10:00:00'), tasks[0]['due']
+
+
+def test_list_tasks_falls_back_to_the_exception_without_a_master():
+	exception_only = (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		'BEGIN:VTODO\r\nUID:series-orphan\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:Orphan occurrence\r\nSTATUS:COMPLETED\r\n'
+		'RECURRENCE-ID;TZID=Europe/Berlin:20261211T100000\r\nEND:VTODO\r\nEND:VCALENDAR\r\n'
+	)
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(exception_only)]))
+	assert len(tasks) == 1
+	assert tasks[0]['summary'] == 'Orphan occurrence'
+	assert tasks[0]['status'] == 'COMPLETED'
+
+
 if __name__ == "__main__":
 	failed = 0
 	for name, fn in sorted(globals().items()):

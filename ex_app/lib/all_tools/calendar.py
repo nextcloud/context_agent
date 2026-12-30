@@ -722,25 +722,39 @@ END:VCALENDAR
 		for cal in calendars_to_check:
 			todos = cal.get_todos(include_completed=include_completed)
 			for todo in todos:
-				# Parse the todo data using ics library
 				try:
-					ical_data = todo.data
-					parsed_cal = Calendar(ical_data)
-
-					for ics_todo in parsed_cal.todos:
-						task_data = {
-							'calendar': cal.name,
-							'summary': ics_todo.name or '',
-							'uid': ics_todo.uid or '',
-							'status': ics_todo.status or 'NEEDS-ACTION',
-							'due': str(ics_todo.due) if ics_todo.due else None,
-							'priority': ics_todo.priority,
-							'description': ics_todo.description or '',
-						}
-						tasks.append(task_data)
-				except:
-					# Fallback if parsing fails
+					parsed_cal = ICalCalendar.from_ical(todo.data)
+				except Exception:
 					continue
+
+				# A recurring series is several VTODOs sharing one UID: the master
+				# (with the RRULE) plus one exception per moved occurrence. ics keeps
+				# the last component per UID, so an exception would shadow the master
+				# and the series would list with the exception's status and deadline.
+				by_uid = {}
+				for component in parsed_cal.walk('VTODO'):
+					uid = str(component.get('uid', ''))
+					group = by_uid.setdefault(uid, {'master': None, 'first': None})
+					if group['first'] is None:
+						group['first'] = component
+					if component.get('recurrence-id') is None:
+						group['master'] = component
+
+				for uid, group in by_uid.items():
+					# Without a master (a resource holding only exceptions) the first
+					# component still represents the series better than nothing
+					component = group['master'] or group['first']
+					due = component.get('due')
+					task_data = {
+						'calendar': cal.name,
+						'summary': str(component.get('summary', '')),
+						'uid': uid,
+						'status': str(component.get('status', 'NEEDS-ACTION')),
+						'due': due.dt.isoformat() if due else None,
+						'priority': component.get('priority'),
+						'description': str(component.get('description', '')),
+					}
+					tasks.append(task_data)
 
 		return tasks
 
