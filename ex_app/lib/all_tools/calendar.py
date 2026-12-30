@@ -745,10 +745,12 @@ END:VCALENDAR
 					# component still represents the series better than nothing
 					component = group['master'] or group['first']
 					# .end is the explicit DUE or DTSTART + DURATION computed — a
-					# duration-based task has a deadline like any other. Malformed
-					# temporal data reads as no deadline rather than hiding the task
+					# duration-based task has a deadline like any other. Read it only
+					# when one of them is present: otherwise .end falls back to DTSTART
+					# and the task would list with a deadline it does not have.
+					# Malformed temporal data reads as no deadline rather than hiding the task
 					try:
-						end = component.end
+						end = component.end if component.get('due') is not None or component.get('duration') is not None else None
 					except Exception:
 						end = None
 					task_data = {

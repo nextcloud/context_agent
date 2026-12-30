@@ -574,6 +574,31 @@ def test_list_tasks_normalizes_lowercase_status_values():
 	assert tasks[0]['status'] == 'COMPLETED', tasks[0]['status']
 
 
+
+def test_list_tasks_reports_no_deadline_for_a_start_only_task():
+	ics = (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		'BEGIN:VTODO\r\nUID:start-only-1\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:start only\r\nDTSTART;TZID=Europe/Berlin:20270108T100000\r\n'
+		'END:VTODO\r\nEND:VCALENDAR\r\n'
+	)
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(ics)]))
+	assert len(tasks) == 1
+	assert tasks[0]['due'] is None, tasks[0]['due']
+
+
+def test_list_tasks_reports_no_deadline_for_a_date_only_start():
+	ics = (
+		'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n'
+		'BEGIN:VTODO\r\nUID:start-only-2\r\nDTSTAMP:20261201T000000Z\r\n'
+		'SUMMARY:date start only\r\nDTSTART;VALUE=DATE:20270108\r\n'
+		'END:VTODO\r\nEND:VCALENDAR\r\n'
+	)
+	tasks = _list_tasks(_FakeCalendar([_FakeTodo(ics)]))
+	assert len(tasks) == 1
+	assert tasks[0]['due'] is None, tasks[0]['due']
+
+
 if __name__ == "__main__":
 	failed = 0
 	for name, fn in sorted(globals().items()):
