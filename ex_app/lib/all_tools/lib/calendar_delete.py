@@ -16,6 +16,7 @@ from ex_app.lib.all_tools.lib.calendar_search import (
 	NAMESPACES,
 	SearchBounds,
 	_check_xml_size,
+	_last_modified,
 	_parse_xml,
 	_validate_expansion_limits,
 )
@@ -37,6 +38,8 @@ class StoredEvent:
 	href: str
 	etag: str
 	data: str
+	# When the server last stored it, if it said so
+	last_modified: datetime | None
 
 	@property
 	def components(self) -> list:
@@ -56,7 +59,7 @@ class StoredEvent:
 def event_query(uid: str) -> str:
 	return (
 		f'<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="{DAV_NAMESPACE}" xmlns:c="{CALDAV_NAMESPACE}">'
-		'<d:prop><d:getetag/><c:calendar-data/></d:prop>'
+		'<d:prop><d:getetag/><d:getlastmodified/><c:calendar-data/></d:prop>'
 		'<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:prop-filter name="UID">'
 		f'<c:text-match collation="i;octet">{escape(uid)}</c:text-match>'
 		'</c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>'
@@ -75,10 +78,29 @@ def parse_events(xml_text: str, uid: str) -> list[StoredEvent]:
 			href=response.findtext('d:href', '', NAMESPACES).strip(),
 			etag=response.findtext('.//d:getetag', '', NAMESPACES).strip(),
 			data=data,
+			last_modified=_last_modified(response),
 		)
 		if any(str(component.get('UID')) == uid for component in event.components):
 			events.append(event)
 	return events
+
+
+def require_unchanged(event: StoredEvent, last_modified: str) -> None:
+	"""ValueError unless the event is still the version that search_calendar_events returned with this last_modified."""
+	try:
+		expected = datetime.fromisoformat(last_modified.strip())
+	except ValueError:
+		expected = None
+	if expected is None or expected.tzinfo is None:
+		raise ValueError(
+			f"Invalid last_modified {last_modified!r}: pass it exactly as search_calendar_events returns it for the event,"
+			" e.g. '2027-01-04T08:15:30+00:00'. Nothing was deleted."
+		)
+	if event.last_modified != expected:
+		raise ValueError(
+			'The event is not the version that was looked up: it was changed since. Nothing was deleted. Look it up again'
+			' with search_calendar_events, and tell the user if it is no longer the event they meant.'
+		)
 
 
 def parse_addresses(xml_text: str) -> set[str]:

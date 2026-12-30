@@ -52,6 +52,7 @@ from ex_app.lib.all_tools.lib.calendar_delete import (
 	parse_addresses,
 	parse_events,
 	people_told,
+	require_unchanged,
 	trash_bin_seconds,
 	without_occurrence,
 )
@@ -311,8 +312,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 			raise Exception(f'Calendar request {method} failed (HTTP {response.status_code})')
 		return response
 
-	async def stored_event(calendar_name, event_uid) -> tuple[StoredEvent, set[str] | None, ImpulseRadius]:
-		"""The event, the addresses of whoever owns its calendar if that is the user, and who can reach that calendar."""
+	async def stored_event(calendar_name, event_uid, last_modified) -> tuple[StoredEvent, set[str] | None, ImpulseRadius]:
+		"""The event, the addresses of whoever owns its calendar if that is the user, and who can reach that calendar.
+
+		Only in the version of last_modified: the confirmation can wait for long, and what is deleted then has to be
+		what it showed.
+		"""
 		user_id = await nc.user
 		response = await dav(
 			'PROPFIND', f'/calendars/{quote(user_id)}/', 207, CALENDAR_PROPFIND, Depth='1',
@@ -336,6 +341,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			raise ValueError(f'No event with the uid {event_uid!r} in the calendar {calendar_name!r}; look it up with search_calendar_events')
 		if len(events) > 1:
 			raise ValueError(f'Several calendars named {calendar_name!r} have this event; it has to be deleted in the Calendar app')
+		require_unchanged(events[0], last_modified)
 		if not owned:
 			return events[0], None, radius
 		principal = await dav(
@@ -351,25 +357,25 @@ async def get_tools(nc: AsyncNextcloudApp):
 		)
 		return response.status_code == 207 and trash_bin_seconds(response.text) > 0
 
-	async def delete_event_radius(calendar_name, event_uid):
+	async def delete_event_radius(calendar_name, event_uid, last_modified):
 		"""Whoever can see the calendar loses the event, and whoever is told about it gets an email."""
-		event, addresses, radius = await stored_event(calendar_name, event_uid)
+		event, addresses, radius = await stored_event(calendar_name, event_uid, last_modified)
 		return ImpulseRadius.EXTERNAL if people_told(event, addresses) else radius
 
-	async def delete_event_reversibility(calendar_name, event_uid, occurrence_start=None):
+	async def delete_event_reversibility(calendar_name, event_uid, last_modified, occurrence_start=None):
 		"""The calendar trash bin keeps a deleted event, but not an occurrence taken out of a series.
 		Cancellations and declines cannot be unsent."""
-		event, addresses, _ = await stored_event(calendar_name, event_uid)
+		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		if occurrence_start or people_told(event, addresses) or not await keeps_deleted_events():
 			return Reversibility.IRREVERSIBLE
 		return Reversibility.RECOVERABLE
 
-	async def delete_event_size(calendar_name, event_uid):
-		event, addresses, _ = await stored_event(calendar_name, event_uid)
+	async def delete_event_size(calendar_name, event_uid, last_modified):
+		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		return 1 + len(people_told(event, addresses))
 
-	async def delete_event_label(calendar_name, event_uid, occurrence_start=None):
-		event, addresses, _ = await stored_event(calendar_name, event_uid)
+	async def delete_event_label(calendar_name, event_uid, last_modified, occurrence_start=None):
+		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		what = find_occurrence(event, occurrence_start) if occurrence_start else event.main
 		start = what['DTSTART'].dt
 		# Ahead of the title, as a long one is cut
@@ -538,13 +544,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@reversibility(delete_event_reversibility)
 	@item_count(delete_event_size)
 	@confirmation_display(labels=delete_event_label)
-	async def delete_event(calendar_name: str, event_uid: str, occurrence_start: Optional[str] = None, whole_series: bool = False):
+	async def delete_event(calendar_name: str, event_uid: str, last_modified: str, occurrence_start: Optional[str] = None, whole_series: bool = False):
 		"""
 		Delete or cancel an event, or one occurrence of a recurring event. If the user organizes the event, everybody
 		invited is sent a cancellation; if the user was invited, the organizer is sent a decline. For a recurring
 		event pass either occurrence_start or whole_series; ask the user which one if they did not say.
 		:param calendar_name: The name of the calendar containing the event (obtainable via search_calendar_events)
 		:param event_uid: The uid of the event (obtainable via search_calendar_events)
+		:param last_modified: The last_modified of the event, exactly as returned by search_calendar_events. An event
+			changed since then is not deleted
 		:param occurrence_start: To delete only one occurrence of a recurring event: its start exactly as returned by
 			search_calendar_events, e.g. '2027-01-11T09:00:00+01:00'
 		:param whole_series: Set to true to delete a recurring event with all its past and future occurrences
@@ -552,7 +560,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		if occurrence_start and whole_series:
 			raise ValueError('Pass either occurrence_start or whole_series, not both')
-		event, addresses, _ = await stored_event(calendar_name, event_uid)
+		event, addresses, _ = await stored_event(calendar_name, event_uid, last_modified)
 		recurring = event.recurring
 		if recurring and not occurrence_start and not whole_series:
 			raise ValueError(

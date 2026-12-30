@@ -39,6 +39,7 @@ BY_ME = ('ORGANIZER:mailto:me@example.net', 'ATTENDEE;PARTSTAT=ACCEPTED:mailto:m
 BY_ALICE = ('ORGANIZER:mailto:alice@example.net', 'ATTENDEE;PARTSTAT=ACCEPTED:mailto:Me@example.net',
 	'ATTENDEE:mailto:bob@example.net')
 WEEKLY = 'RRULE:FREQ=WEEKLY;COUNT=4'
+ARGS = {'calendar_name': 'Work', 'event_uid': 'e1', 'last_modified': '2027-01-04T08:15:30+00:00'}
 
 
 def _vevent(*lines, uid='e1', start='20270111T090000', summary='Sync'):
@@ -60,6 +61,7 @@ class _FakeNc:
 		self.trash_seconds = trash_seconds
 		self.write_status = write_status
 		self.writes = []
+		self.last_modified = 'Mon, 04 Jan 2027 08:15:30 GMT'
 		self.app_cfg = SimpleNamespace(endpoint='http://nc/cloud')
 		cfg = SimpleNamespace(endpoint='http://nc/cloud', dav_endpoint=f'http://nc{DAV}')
 		self._session = SimpleNamespace(adapter_dav=self, cfg=cfg)
@@ -93,7 +95,10 @@ class _FakeNc:
 		else:
 			[events] = [events for _, uri, _, events in self.calendars if path == f'/calendars/me/{uri}/']
 			responses = [
-				(f'{DAV}{path}{file}', f'<d:getetag>"{file}-1"</d:getetag><c:calendar-data>{escape(ics)}</c:calendar-data>')
+				(f'{DAV}{path}{file}', (
+					f'<d:getetag>"{file}-1"</d:getetag><d:getlastmodified>{self.last_modified}</d:getlastmodified>'
+					f'<c:calendar-data>{escape(ics)}</c:calendar-data>'
+				))
 				for file, ics in events.items()
 			]
 		return SimpleNamespace(status_code=207, text=(
@@ -118,7 +123,7 @@ async def _tool(nc):
 
 def _call(nc, **args):
 	async def run():
-		return await (await _tool(nc)).ainvoke({'calendar_name': 'Work', 'event_uid': 'e1', **args})
+		return await (await _tool(nc)).ainvoke({**ARGS, **args})
 	return asyncio.run(run())
 
 
@@ -133,11 +138,17 @@ def _error(nc, **args):
 def _classify(nc, **args):
 	async def run():
 		tool = await _tool(nc)
-		args_ = {'calendar_name': 'Work', 'event_uid': 'e1', **args}
+		args_ = {**ARGS, **args}
 		return (
 			await classify_tool_call(tool, args_), await classify_reversibility(tool, args_),
 			await classify_item_count(tool, args_, 50), await classify_destructive(tool, args_),
 		)
+	return asyncio.run(run())
+
+
+def _label(nc, **args):
+	async def run():
+		return await describe_tool_call(await _tool(nc), {**ARGS, **args})
 	return asyncio.run(run())
 
 
@@ -228,6 +239,29 @@ def test_an_event_changed_meanwhile_or_in_a_read_only_calendar_is_reported():
 	assert 'not allowed' in _error(_with(_vevent(), write_status=403))
 
 
+def test_an_event_changed_since_it_was_looked_up_is_neither_shown_nor_deleted():
+	nc = _with(_vevent())
+	assert _classify(nc)[0] == ImpulseRadius.SELF
+	# While the confirmation waits, the event becomes another one with other people
+	nc.calendars = _with(_vevent(*BY_ME, summary='Board meeting')).calendars
+	nc.last_modified = 'Mon, 04 Jan 2027 08:15:31 GMT'
+	assert 'it was changed since' in _error(nc)
+	assert nc.writes == []
+	# Confirmed as the worst case, without naming an event nobody looked up
+	assert _classify(nc) == (ImpulseRadius.EXTERNAL, Reversibility.IRREVERSIBLE, None, True)
+	assert _label(nc) is None
+	assert 'Board meeting' in _call(nc, last_modified='2027-01-04T08:15:31Z')
+
+
+def test_an_unusable_last_modified_deletes_nothing():
+	nc = _with(_vevent())
+	for value in ('', 'yesterday', '2027-01-04T08:15:30'):
+		assert 'Invalid last_modified' in _error(nc, last_modified=value)
+	nc.last_modified = ''
+	assert 'Nothing was deleted' in _error(nc)
+	assert nc.writes == []
+
+
 def test_the_result_says_who_is_told():
 	assert _call(_with(_vevent(*BY_ME))).endswith(
 		'The server sends a cancellation to alice@example.net, guest@elsewhere.example.')
@@ -302,13 +336,11 @@ def test_the_organizer_is_told_when_a_changed_occurrence_goes_with_a_declined_se
 
 
 def test_the_confirmation_names_the_event_and_who_is_told():
-	async def label(nc, **args):
-		return await describe_tool_call(await _tool(nc), {'calendar_name': 'Work', 'event_uid': 'e1', **args})
-	assert asyncio.run(label(_with(_vevent(*BY_ALICE)))) == {
+	assert _label(_with(_vevent(*BY_ALICE))) == {
 		'event': 'Monday, 2027-01-11: Sync', 'recipients': ['alice@example.net'],
 	}
-	assert asyncio.run(label(_with(_vevent(WEEKLY)), whole_series=True))['event'] == 'Monday, 2027-01-11, the whole series: Sync'
-	assert asyncio.run(label(_with(_vevent(WEEKLY)), occurrence_start='2027-01-18'))['event'] == (
+	assert _label(_with(_vevent(WEEKLY)), whole_series=True)['event'] == 'Monday, 2027-01-11, the whole series: Sync'
+	assert _label(_with(_vevent(WEEKLY)), occurrence_start='2027-01-18')['event'] == (
 		'Monday, 2027-01-18, only this occurrence: Sync')
 
 
