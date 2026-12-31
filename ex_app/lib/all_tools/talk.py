@@ -585,9 +585,13 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 	# --- Read marker ---
 
+	async def mark_reversibility(mark_as=None):
+		"""Marking as unread again brings back only the last message, and no notifications about mentions."""
+		return Reversibility.REVERSIBLE if mark_as == 'unread' else Reversibility.IRREVERSIBLE
+
 	@tool
 	@impulse(ImpulseRadius.SELF)
-	@reversibility(Reversibility.REVERSIBLE)
+	@reversibility(mark_reversibility)
 	@item_count(1)
 	@confirmation_display(labels=conversation_label)
 	async def mark_conversation_read_or_unread(conversation_name: str, mark_as: Literal['read', 'unread']):

@@ -106,7 +106,9 @@ def test_other_values_and_unknown_conversations_are_refused():
 def test_classification_and_label():
 	tool, args = _tool(_FakeNc()), {'conversation_name': TOKEN, 'mark_as': 'read'}
 	assert asyncio.run(classify_tool_call(tool, args)) == ImpulseRadius.SELF
-	assert asyncio.run(classify_reversibility(tool, args)) == Reversibility.REVERSIBLE
+	# Marking as unread again only brings back the last message
+	assert asyncio.run(classify_reversibility(tool, args)) == Reversibility.IRREVERSIBLE
+	assert asyncio.run(classify_reversibility(tool, {**args, 'mark_as': 'unread'})) == Reversibility.REVERSIBLE
 	assert asyncio.run(describe_tool_call(tool, args)) == {'conversation': 'Design'}
 
 
