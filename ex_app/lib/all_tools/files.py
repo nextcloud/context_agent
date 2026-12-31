@@ -246,7 +246,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 		if parseable:
 			try:
-				text = await parse_file_text(nc, file_path=file_path)
+				text = await parse_file_text(nc, file_path=file_path, mimetype=response.headers.get('Content-Type', ''))
 			except RuntimeError as e:
 				return f'Failed to read the file: {e}'
 		size = len(text.encode('utf-8'))
