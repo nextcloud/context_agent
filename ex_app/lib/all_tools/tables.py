@@ -27,7 +27,12 @@ def read_answer(response):
 		except ValueError:
 			body = None
 		message = body.get('message') if isinstance(body, dict) else None
-		raise ValueError(f'The Tables request failed with HTTP {response.status_code}: {message or response.reason}')
+		error = ValueError(f'The Tables request failed with HTTP {response.status_code}: {message or response.reason}')
+		# The status lets the agent tell a busy server from a wrong call. Tables also
+		# answers 500 when a row does not exist, so that one says nothing about the server.
+		if response.status_code != 500:
+			error.status_code = response.status_code
+		raise error
 	return response.json()
 
 

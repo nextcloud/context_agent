@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from niquests import Response  # noqa: E402
 
 from ex_app.lib.all_tools import tables  # noqa: E402
+from ex_app.lib.graph import is_server_unavailable  # noqa: E402
 
 CALLS = {
 	'list_tables': {},
@@ -54,7 +55,7 @@ def _error(name, status, reason, content):
 	try:
 		result = _call(name, status, reason, content)
 	except ValueError as exc:
-		return str(exc)
+		return exc
 	raise AssertionError(f'expected ValueError from {name}, got {result!r}')
 
 
@@ -65,14 +66,21 @@ def test_every_tool_is_covered():
 
 def test_failed_request_raises_the_message_of_tables():
 	for name in CALLS:
-		error = _error(name, 400, 'Bad Request', b'{"message": "Mandatory column cannot be empty."}')
+		error = str(_error(name, 400, 'Bad Request', b'{"message": "Mandatory column cannot be empty."}'))
 		assert error == 'The Tables request failed with HTTP 400: Mandatory column cannot be empty.', (name, error)
 
 
 def test_failed_request_without_a_message_raises_the_reason():
 	for content in (b'', b'[]', b'{}', b'<html></html>'):
-		error = _error('list_rows', 404, 'Not Found', content)
+		error = str(_error('list_rows', 404, 'Not Found', content))
 		assert error == 'The Tables request failed with HTTP 404: Not Found', (content, error)
+
+
+def test_only_a_busy_server_counts_as_unavailable():
+	# 500 is also the answer for a row that does not exist
+	for status, unavailable in ((400, False), (404, False), (429, True), (500, False), (503, True)):
+		error = _error('update_row', status, 'Reason', b'')
+		assert is_server_unavailable(error) is unavailable, status
 
 
 def test_successful_request_returns_the_answer():
