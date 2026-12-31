@@ -32,7 +32,7 @@ def _absence(first, last, replacement=''):
 
 
 class _FakeNc:
-	"""absences: user id -> absence; in_effect: the ids /now answers for; users: who autocomplete finds"""
+	"""absences: user id -> absence; in_effect: the ids /now answers for; users: who autocomplete finds, never the current user"""
 
 	def __init__(self, absences=None, in_effect=(), users=('alice', 'bob'), error=None, dav=None):
 		self.absences = absences or {}
@@ -54,7 +54,7 @@ class _FakeNc:
 		assert method == 'GET'
 		self.paths.append(path)
 		if path == '/ocs/v2.php/core/autocomplete/get':
-			return [{'id': u, 'label': u.title()} for u in self.users if params['search'].casefold() in u.casefold()]
+			return [{'id': u, 'label': u.title()} for u in self.users if u != 'me' and params['search'].casefold() in u.casefold()]
 		if self.error:
 			raise NextcloudException(self.error)
 		assert path.startswith(API), path
@@ -139,6 +139,12 @@ def test_one_day_absence_in_new_zealand_is_past_once_it_has_ended():
 	# The day ends at 11:00 UTC there
 	nc = _FakeNc({'bob': _absence('2026-12-31', '2026-12-31')})
 	assert _ask(nc, 'bob', datetime(2026, 12, 31, 11, 30, tzinfo=timezone.utc))['state'] == 'past'
+
+
+def test_own_user_id_in_another_case_is_found():
+	nc = _FakeNc({'me': _absence('2026-12-28', '2027-01-08')}, in_effect=('me',), users=('me', 'alice'))
+	result = _ask(nc, 'Me')
+	assert (result['user_id'], result['state']) == ('me', 'absent_now'), result
 
 
 if __name__ == '__main__':

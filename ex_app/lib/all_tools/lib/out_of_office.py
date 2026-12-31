@@ -46,6 +46,9 @@ def _not_now(first: date, now: datetime) -> str:
 async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetime) -> dict:
 	own_id = await nc.user
 	user_id = (user_id or '').strip() or own_id
+	if user_id.casefold() == own_id.casefold():
+		# The lookup below never finds the current user
+		user_id = own_id
 	if not (await nc.capabilities).get('dav', {}).get('absence-supported'):
 		return {
 			'user_id': user_id,
