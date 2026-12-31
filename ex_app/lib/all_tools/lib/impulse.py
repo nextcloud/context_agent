@@ -175,7 +175,7 @@ LABEL_FIELDS = frozenset({
 	'file', 'new_public_tag', 'tag', 'shared_with', 'public_link', 'team', 'member',
 	'sender', 'recipients', 'scheduled_task', 'project', 'assignee',
 	'conversation', 'author', 'message', 'poll', 'options',
-	'ticket', 'ticket_number',
+	'ticket', 'ticket_number', 'event',
 })
 
 # A label names an item, it is not a place for the text being sent: longer
