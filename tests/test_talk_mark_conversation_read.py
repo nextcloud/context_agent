@@ -15,7 +15,13 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nc_py_api.talk import Conversation, ConversationType  # noqa: E402
+from nc_py_api.talk import (  # noqa: E402
+	AttendeePermissions,
+	Conversation,
+	ConversationType,
+	ParticipantType,
+	WebinarLobbyStates,
+)
 
 from ex_app.lib.all_tools import talk  # noqa: E402
 from ex_app.lib.all_tools.lib.impulse import (  # noqa: E402
@@ -33,16 +39,21 @@ NAME = 'mark_conversation_read_or_unread'
 class _FakeNc:
 	"""A user with one conversation; messages is how many it has, unread how many of them are"""
 
-	def __init__(self, unread=0, messages=10):
+	def __init__(self, unread=0, messages=10, lobby=False, role=ParticipantType.USER, permissions=AttendeePermissions.DEFAULT):
 		self.unread = unread
 		self.messages = messages
+		self.room = {
+			'lobbyState': WebinarLobbyStates.NON_MODERATORS if lobby else WebinarLobbyStates.NO_LOBBY,
+			'participantType': role,
+			'permissions': permissions,
+		}
 		self.calls = []
 		self.talk = self
 
 	async def get_user_conversations(self):
 		return [Conversation({
 			'displayName': 'Design', 'token': TOKEN, 'type': ConversationType.GROUP,
-			'unreadMessages': self.unread, 'lastActivity': 0,
+			'unreadMessages': self.unread, 'lastActivity': 0, **self.room,
 		})]
 
 	async def ocs(self, method, path):
@@ -90,6 +101,29 @@ def test_unread_messages_are_not_lost_by_marking_as_unread():
 def test_conversation_without_messages_cannot_be_unread():
 	result = _mark(_FakeNc(messages=0), 'unread')
 	assert result['unread_messages'] == 0 and 'no message' in result['note'], result
+
+
+def test_nothing_is_changed_while_the_user_waits_in_the_lobby():
+	# Talk reports no unread messages there, however many there are
+	for mark_as in ('read', 'unread'):
+		nc = _FakeNc(lobby=True)
+		try:
+			_mark(nc, mark_as)
+		except ValueError as e:
+			assert 'lobby' in str(e), e
+		else:
+			raise AssertionError('expected an error')
+		assert nc.calls == []
+
+
+def test_lobby_does_not_stop_those_who_can_pass_it():
+	for allowed in (
+		{'role': ParticipantType.OWNER}, {'role': ParticipantType.MODERATOR}, {'role': ParticipantType.GUEST_MODERATOR},
+		{'permissions': AttendeePermissions.CUSTOM | AttendeePermissions.IGNORE},
+	):
+		nc = _FakeNc(lobby=True, **allowed)
+		_mark(nc, 'read')
+		assert nc.calls == ['POST'], allowed
 
 
 def test_other_values_and_unknown_conversations_are_refused():

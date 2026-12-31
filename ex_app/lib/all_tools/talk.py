@@ -8,7 +8,14 @@ from typing import Literal, Optional
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp, NextcloudException
-from nc_py_api.talk import Conversation, ConversationType, TalkMessage
+from nc_py_api.talk import (
+	AttendeePermissions,
+	Conversation,
+	ConversationType,
+	ParticipantType,
+	TalkMessage,
+	WebinarLobbyStates,
+)
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
@@ -280,6 +287,18 @@ def find_conversation(conversations: list[Conversation], name: str) -> Conversat
 		if conversation.token == name or conversation.display_name.translate(_INVISIBLE_IN_NAMES) == wanted:
 			return conversation
 	raise ValueError(f'No conversation named "{name}". Call list_talk_conversations and pass the exact name or the token.')
+
+
+MODERATORS = (ParticipantType.OWNER, ParticipantType.MODERATOR, ParticipantType.GUEST_MODERATOR)
+
+
+def waits_in_lobby(conversation: Conversation) -> bool:
+	"""Whether the lobby keeps the user out of the conversation; Talk then reports no messages and none unread."""
+	return (
+		conversation.lobby_state == WebinarLobbyStates.NON_MODERATORS
+		and conversation.participant_type not in MODERATORS
+		and not conversation.permissions & AttendeePermissions.IGNORE
+	)
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -603,6 +622,11 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:return: the conversation and its number of unread messages, with a note if nothing was changed
 		"""
 		conversation = await _get_conversation(conversation_name)
+		if waits_in_lobby(conversation):
+			raise ValueError(
+				'The user is waiting in the lobby of this conversation and cannot see its messages, so nothing was'
+				' changed. It can be marked once a moderator has opened the conversation.'
+			)
 		result = {'conversation': conversation.display_name}
 		if mark_as == 'unread' and conversation.unread_messages_count:
 			# Talk would mark all but the last message as read
