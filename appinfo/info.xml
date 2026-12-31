@@ -49,9 +49,15 @@ Positive:
 		</docker-install>
         <routes>
 			<route>
-				<url>^/mcp</url>
+				<url>^/mcp/?$</url>
 				<verb>POST,GET,DELETE</verb>
-				<access_level>USER</access_level>
+				<access_level>PUBLIC</access_level>
+				<headers_to_exclude>[]</headers_to_exclude>
+			</route>
+			<route>
+				<url>^/\.well-known/oauth-protected-resource/mcp$</url>
+				<verb>GET</verb>
+				<access_level>PUBLIC</access_level>
 				<headers_to_exclude>[]</headers_to_exclude>
 			</route>
 		</routes>

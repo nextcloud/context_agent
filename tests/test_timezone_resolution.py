@@ -119,7 +119,7 @@ def test_starts_at_with_offset_needs_no_timezone():
 class _FakeCalendar:
 	name = "Personal"
 
-	def todos(self):
+	def get_todos(self, include_completed=False):
 		return []
 
 

@@ -10,7 +10,8 @@ import asyncio
 
 from niquests import RequestException
 import json
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from nc_py_api import NextcloudApp, NextcloudException, AsyncNextcloudApp
 from nc_py_api.ex_app import (
     AppAPIAuthMiddleware,
@@ -24,6 +25,7 @@ from nc_py_api.ex_app import (
 from ex_app.lib.agent import react
 from ex_app.lib.errors import UserFacingError
 from ex_app.lib.logger import format_exception_with_ocs_body, log, logger
+from ex_app.lib.mcp_auth import METADATA_ROUTE, NO_STORE, MCPAuthGate, get_proxy_path, protected_resource_metadata
 from ex_app.lib.mcp_server import UserAuthMiddleware, ToolListMiddleware
 from ex_app.lib.nc_clients import user_client
 from ex_app.lib.transient import retry_transient
@@ -549,7 +551,15 @@ async def wait_for_task(interval = None):
     TRIGGER.clear()
 
 
-APP.mount("/mcp", http_mcp_app)
+@APP.get(METADATA_ROUTE)
+async def mcp_protected_resource_metadata(request: Request):
+    metadata = await protected_resource_metadata(get_proxy_path(request.scope["headers"]))
+    if metadata is None:
+        return JSONResponse({"error": "temporarily_unavailable"}, status_code=503, headers=NO_STORE)
+    return JSONResponse(metadata, headers=NO_STORE)
+
+
+APP.mount("/mcp", MCPAuthGate(http_mcp_app))
 APP.add_middleware(MCPTransportMiddleware)
 
 if __name__ == "__main__":
