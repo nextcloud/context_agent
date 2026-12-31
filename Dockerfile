@@ -45,7 +45,7 @@ RUN poetry install && \
 
 # Runtime stage: interpreter + app venv + frpc only — no build toolchain,
 # no vim, no git, no curl, no pipx/poetry.
-FROM python:3.13-slim-trixie
+FROM python:3.13-slim-trixie AS runtime
 
 # procps provides pgrep, required by healthcheck.sh.
 RUN apt-get update && \
@@ -68,3 +68,11 @@ WORKDIR /ex_app/lib
 ENV PYTHONPATH="/"
 ENTRYPOINT ["/start.sh", "/opt/app/.venv/bin/python", "main.py"]
 HEALTHCHECK --interval=2s --timeout=2s --retries=300 CMD /healthcheck.sh
+
+FROM runtime AS poppler
+RUN apt-get update && \
+  apt-get install -y --no-install-recommends poppler-utils && \
+  rm -rf /var/lib/apt/lists/*
+ENV CONTEXT_AGENT_FILE_TEXT_ADDINS=poppler
+
+FROM runtime AS standard

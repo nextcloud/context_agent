@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import asyncio
+import os
 import re
 import xml.etree.ElementTree as ET
 from collections import deque
 from collections.abc import Iterator
+from contextlib import suppress
 from urllib.parse import quote, unquote, urlparse
 
 from nc_py_api import AsyncNextcloudApp
@@ -12,6 +14,7 @@ from nc_py_api._exceptions import NextcloudException
 from nc_py_api.ex_app import LogLvl
 from nc_py_api.files.files_async import AsyncFilesAPI, FsNode
 
+from ex_app.lib.all_tools.lib import load_task_addins
 from ex_app.lib.logger import log
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 
@@ -21,7 +24,7 @@ from ex_app.lib.all_tools.lib.session import nc_dav_request
 TEXT_LIKE_MIMETYPE_PARTS = ('text/', 'application/json', 'application/xml', 'application/xhtml', '+xml', '+json')
 MAX_FILE_SIZE = 100_000  # 100kB, approx. 25k tokens
 # The types the Assistant app extracts text from, see AssistantService::parseTextFromFile().
-# For other types it returns the raw content, so it is not asked about them.
+# Additional types may be handled by selected file_text add-ins.
 PARSEABLE_MIMETYPES = frozenset((
 	'application/pdf',
 	'application/msword',
@@ -30,6 +33,133 @@ PARSEABLE_MIMETYPES = frozenset((
 	'text/rtf',
 ))
 PARSE_FILE_URL = '/ocs/v2.php/apps/assistant/api/v1/parse-file'
+MAX_ADDIN_FILE_SIZE = 20_000_000
+MAX_ADDIN_TEXT_SIZE = 20_000_000
+ADDIN_TIMEOUT = 15
+PDFTOTEXT_PATH = '/usr/bin/pdftotext'
+
+
+class AddinPermissionDenied(Exception):
+	"""A document's permissions prohibit extraction."""
+
+
+class AddinLimitExceeded(Exception):
+	"""An add-in exceeded its resource limit."""
+
+
+class PopplerPdfTextAddin:
+	"""Extract PDF text with an optional, local Poppler executable."""
+
+	def supports(self, mimetype: str) -> bool:
+		return mimetype.split(';')[0].strip().lower() == 'application/pdf' and os.access(PDFTOTEXT_PATH, os.X_OK)
+
+	@staticmethod
+	async def _read_limited(process: asyncio.subprocess.Process, document: bytes) -> bytes:
+		async def write_document() -> None:
+			try:
+				process.stdin.write(document)
+				await process.stdin.drain()
+			except (BrokenPipeError, ConnectionResetError):
+				pass
+			finally:
+				process.stdin.close()
+
+		writer = asyncio.create_task(write_document())
+		output = bytearray()
+		try:
+			while chunk := await process.stdout.read(65536):
+				output.extend(chunk)
+				if len(output) > MAX_ADDIN_TEXT_SIZE:
+					raise AddinLimitExceeded('PDF text exceeds the add-in output limit')
+			await writer
+			await process.wait()
+			return bytes(output)
+		finally:
+			if not writer.done():
+				writer.cancel()
+				with suppress(asyncio.CancelledError):
+					await writer
+
+	async def extract(self, document: bytes) -> str | None:
+		process = await asyncio.create_subprocess_exec(
+			PDFTOTEXT_PATH, '-enc', 'UTF-8', '-layout', '-', '-',
+			stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+		)
+		try:
+			output = await asyncio.wait_for(self._read_limited(process, document), timeout=ADDIN_TIMEOUT)
+		except TimeoutError as error:
+			if process.returncode is None:
+				process.kill()
+			await process.wait()
+			raise AddinLimitExceeded('PDF extraction exceeded the time limit') from error
+		except BaseException:
+			if process.returncode is None:
+				process.kill()
+			await process.wait()
+			raise
+		if process.returncode == 3:
+			raise AddinPermissionDenied('PDF permissions do not allow text extraction')
+		if process.returncode != 0 or not output:
+			return None
+		try:
+			return output.decode('utf-8')
+		except UnicodeDecodeError:
+			return None
+
+
+def _file_text_addins_for(mimetype: str) -> list:
+	addins = []
+	for addin in load_task_addins('file_text', {'poppler': PopplerPdfTextAddin}):
+		try:
+			if addin.supports(mimetype):
+				addins.append(addin)
+		except Exception:
+			continue
+	return addins
+
+
+async def _parse_with_addins(
+	nc: AsyncNextcloudApp, mimetype: str, file_path: str | None, file_id: int | None,
+) -> str | None:
+	addins = _file_text_addins_for(mimetype)
+	if not addins:
+		return None
+	files_handle = AsyncFilesAPI(nc._session)
+	try:
+		node = await (files_handle.by_path(file_path) if file_path is not None else files_handle.by_id(file_id))
+		if node is None or node.is_dir:
+			return None
+		size = node.info.content_length
+		if not isinstance(size, int) or size > MAX_ADDIN_FILE_SIZE:
+			return None
+		user_id = (await nc.ocs('GET', '/ocs/v2.php/cloud/user'))['id']
+		url = f"{nc.app_cfg.endpoint}/remote.php/dav/files/{quote(user_id, safe='')}/{quote(node.user_path.lstrip('/'))}"
+		response = await nc_dav_request(nc, 'GET', url, stream=True)
+		try:
+			response.raise_for_status()
+			document = bytearray()
+			async for chunk in await response.iter_content(chunk_size=65536):
+				document.extend(chunk)
+				if len(document) > MAX_ADDIN_FILE_SIZE:
+					return None
+		finally:
+			await response.close()
+		document = bytes(document)
+	except Exception:
+		return None
+	for addin in addins:
+		try:
+			text = await addin.extract(document)
+		except (AddinPermissionDenied, AddinLimitExceeded) as error:
+			raise RuntimeError(str(error)) from error
+		except Exception:
+			continue
+		if not isinstance(text, str) or not text:
+			continue
+		if len(text.encode('utf-8')) > MAX_ADDIN_TEXT_SIZE:
+			raise RuntimeError('Document text exceeds the add-in output limit')
+		return text
+	return None
 
 # Text search in a file: only the matching lines are returned, so the file can be much larger
 SEARCH_MAX_FILE_SIZE = 20_000_000
@@ -257,15 +387,23 @@ async def get_file_node(nc: AsyncNextcloudApp, file_id: int) -> FsNode:
 
 
 def is_parseable(mimetype: str) -> bool:
-	"""Whether the Assistant app extracts the text of a file of this type, e.g. `application/pdf`."""
-	return mimetype.split(';')[0].strip().lower() in PARSEABLE_MIMETYPES
+	"""Whether Assistant or a selected add-in can extract this file type."""
+	return mimetype.split(';')[0].strip().lower() in PARSEABLE_MIMETYPES or bool(_file_text_addins_for(mimetype))
 
 
-async def parse_file_text(nc: AsyncNextcloudApp, file_path: str | None = None, file_id: int | None = None) -> str:
-	"""The text of a PDF or office document, extracted by the Assistant app as the current user.
+async def parse_file_text(
+	nc: AsyncNextcloudApp, file_path: str | None = None, file_id: int | None = None, mimetype: str | None = None,
+) -> str:
+	"""The text of a PDF or office document, extracted as the current user.
 
 	Unlike a conversion, this creates no file. RuntimeError if the text cannot be extracted.
 	"""
+	if mimetype is not None:
+		text = await _parse_with_addins(nc, mimetype, file_path, file_id)
+		if text is not None:
+			return text
+		if mimetype.split(';')[0].strip().lower() not in PARSEABLE_MIMETYPES:
+			raise RuntimeError('No selected add-in could extract text from this file type')
 	params = {'filePath': file_path} if file_path is not None else {'fileId': file_id}
 	try:
 		return (await nc.ocs('POST', PARSE_FILE_URL, json=params))['parsedText']
@@ -294,7 +432,7 @@ async def get_file_contents(nc: AsyncNextcloudApp, fsnode: FsNode) -> str:
 	if fsnode.is_dir:
 		raise RuntimeError('Folder found at the given file id, skipping download')
 	if is_parseable(fsnode.info.mimetype):
-		text = await parse_file_text(nc, file_id=fsnode.info.fileid)
+		text = await parse_file_text(nc, file_id=fsnode.info.fileid, mimetype=fsnode.info.mimetype)
 		# The limit is for the text, a PDF is often much larger than its text
 		size = len(text.encode('utf-8'))
 		if size > MAX_FILE_SIZE:
@@ -381,7 +519,7 @@ async def _read_searchable_text(nc: AsyncNextcloudApp, node: FsNode) -> str:
 	if node.is_dir:
 		raise RuntimeError('it is a folder, list its files with get_file_tree and search them one by one')
 	if is_parseable(node.info.mimetype):
-		text = await parse_file_text(nc, file_id=node.info.fileid)
+		text = await parse_file_text(nc, file_id=node.info.fileid, mimetype=node.info.mimetype)
 		if len(text.encode('utf-8')) > SEARCH_MAX_FILE_SIZE:
 			raise RuntimeError(
 				f'its text is larger than the limit of {SEARCH_MAX_FILE_SIZE} bytes. {SEARCH_NO_OTHER_WAY}'

@@ -237,6 +237,328 @@ def test_only_types_the_assistant_parses_are_sent_to_it():
 	assert not files_lib.is_parseable('text/plain')
 
 
+class _FakeAddinFiles:
+	def __init__(self, nc, size=1000):
+		self.nc = nc
+		self.node = _node(nc.content_type, size)
+		self.node.user_path = '/Documents/minutes.pdf'
+
+	async def by_path(self, path):
+		assert path == '/Documents/minutes.pdf'
+		return self.node
+
+	async def by_id(self, file_id):
+		assert file_id == 7
+		return self.node
+
+class _FakeAddin:
+	def __init__(self, outcome):
+		self.outcome = outcome
+		self.calls = 0
+
+	def supports(self, mimetype):
+		return mimetype == PDF
+
+	async def extract(self, document):
+		assert document == b'%PDF-1.4\n'
+		self.calls += 1
+		if isinstance(self.outcome, Exception):
+			raise self.outcome
+		return self.outcome
+
+
+def _with_addins(nc, addins, *, by_link=False, size=1000, document=b'%PDF-1.4\n'):
+	nc.raw_body = document
+	originals = files_lib.AsyncFilesAPI, files_lib.load_task_addins
+	files_lib.AsyncFilesAPI = lambda session: _FakeAddinFiles(nc, size)
+	files_lib.load_task_addins = lambda task, builtins: addins
+	try:
+		if by_link:
+			return asyncio.run(files_lib.get_file_contents(nc, _node(PDF, size)))
+		return _get_file_content(nc, '/Documents/minutes.pdf')
+	finally:
+		files_lib.AsyncFilesAPI, files_lib.load_task_addins = originals
+
+
+def test_selected_addin_runs_before_assistant_for_file_path():
+	nc = _FakeAsyncNc(content_type=PDF)
+	addin = _FakeAddin('Add-in text')
+	assert _with_addins(nc, [addin]) == 'Add-in text'
+	assert addin.calls == 1
+	assert ('DAV', 'body') in nc.calls
+	assert not any(call[0] == 'OCS' for call in nc.calls)
+	assert nc.response.closed
+
+
+def test_addins_fall_through_in_order_to_assistant():
+	nc = _FakeAsyncNc(content_type=PDF)
+	first = _FakeAddin(None)
+	second = _FakeAddin(RuntimeError('Cannot parse'))
+	assert _with_addins(nc, [first, second]) == 'The minutes'
+	assert first.calls == second.calls == 1
+	assert ('OCS', 'POST', {'filePath': '/Documents/minutes.pdf'}) in nc.calls
+
+
+def test_addin_reads_file_link_through_current_user_session():
+	nc = _FakeAsyncNc(content_type=PDF)
+	assert _with_addins(nc, [_FakeAddin('Linked text')], by_link=True) == 'Linked text'
+	assert ('DAV', 'body') in nc.calls
+	assert not any(call[0] == 'OCS' for call in nc.calls)
+
+
+def test_addin_permission_error_does_not_fall_through():
+	nc = _FakeAsyncNc(content_type=PDF)
+	result = _with_addins(nc, [_FakeAddin(files_lib.AddinPermissionDenied('PDF extraction denied'))])
+	assert result == 'Failed to read the file: PDF extraction denied', result
+	assert not any(call[0] == 'OCS' for call in nc.calls)
+
+
+def test_oversize_addin_input_falls_back_without_download():
+	nc = _FakeAsyncNc(content_type=PDF)
+	assert _with_addins(nc, [_FakeAddin('Unused')], size=files_lib.MAX_ADDIN_FILE_SIZE + 1) == 'The minutes'
+	assert ('DAV', 'body') not in nc.calls
+	assert ('OCS', 'POST', {'filePath': '/Documents/minutes.pdf'}) in nc.calls
+
+
+def test_stream_limit_falls_back_when_file_is_larger_than_reported():
+	nc = _FakeAsyncNc(content_type=PDF)
+	limit = files_lib.MAX_ADDIN_FILE_SIZE
+	files_lib.MAX_ADDIN_FILE_SIZE = 8
+	try:
+		assert _with_addins(nc, [_FakeAddin('Unused')], size=7) == 'The minutes'
+	finally:
+		files_lib.MAX_ADDIN_FILE_SIZE = limit
+	assert ('DAV', 'body') in nc.calls
+	assert ('OCS', 'POST', {'filePath': '/Documents/minutes.pdf'}) in nc.calls
+
+
+def test_selected_addin_can_support_a_new_document_type():
+	nc = _FakeAsyncNc(content_type='application/x-special')
+
+	class SpecialAddin:
+		def supports(self, mimetype):
+			return mimetype == 'application/x-special'
+
+		async def extract(self, document):
+			assert document == b'special bytes'
+			return 'Special text'
+
+	assert _with_addins(nc, [SpecialAddin()], document=b'special bytes') == 'Special text'
+	assert ('DAV', 'body') in nc.calls
+	assert not any(call[0] == 'OCS' and call[1] == 'POST' for call in nc.calls)
+
+
+def test_new_document_type_does_not_fall_through_to_raw_or_assistant():
+	nc = _FakeAsyncNc(content_type='application/x-special')
+
+	class SpecialAddin:
+		def supports(self, mimetype):
+			return mimetype == 'application/x-special'
+
+		async def extract(self, document):
+			return None
+
+	result = _with_addins(nc, [SpecialAddin()], document=b'special bytes')
+	assert result == 'Failed to read the file: No selected add-in could extract text from this file type'
+	assert not any(call[0] == 'OCS' and call[1] == 'POST' for call in nc.calls)
+
+
+def test_task_addins_are_opt_in_and_ordered():
+	from ex_app.lib.all_tools.lib import load_task_addins
+
+	name = 'CONTEXT_AGENT_FILE_TEXT_ADDINS'
+	original = os.environ.get(name)
+	try:
+		os.environ.pop(name, None)
+		assert load_task_addins('file_text', {'first': lambda: 'first'}) == []
+		os.environ[name] = 'second,missing,first,second'
+		assert load_task_addins('file_text', {'first': lambda: 'first', 'second': lambda: 'second'}) == [
+			'second', 'first',
+		]
+	finally:
+		if original is None:
+			os.environ.pop(name, None)
+		else:
+			os.environ[name] = original
+
+
+def test_entry_point_discovery_failure_keeps_built_in_fallback():
+	from ex_app.lib.all_tools import lib as addins_lib
+
+	def unavailable(group):
+		raise RuntimeError('metadata unavailable')
+
+	original_entry_points = addins_lib.entry_points
+	original_setting = os.environ.get('CONTEXT_AGENT_FILE_TEXT_ADDINS')
+	addins_lib.entry_points = unavailable
+	os.environ['CONTEXT_AGENT_FILE_TEXT_ADDINS'] = 'builtin'
+	try:
+		assert addins_lib.load_task_addins('file_text', {'builtin': lambda: 'available'}) == ['available']
+	finally:
+		addins_lib.entry_points = original_entry_points
+		if original_setting is None:
+			os.environ.pop('CONTEXT_AGENT_FILE_TEXT_ADDINS', None)
+		else:
+			os.environ['CONTEXT_AGENT_FILE_TEXT_ADDINS'] = original_setting
+
+
+def test_external_task_entry_point_is_loaded_only_when_selected():
+	from ex_app.lib.all_tools import lib as addins_lib
+
+	class FakeEntryPoint:
+		name = 'external'
+
+		def load(self):
+			return lambda: 'external instance'
+
+	original_entry_points = addins_lib.entry_points
+	original_setting = os.environ.get('CONTEXT_AGENT_FILE_TEXT_ADDINS')
+	addins_lib.entry_points = lambda group: [FakeEntryPoint()]
+	try:
+		os.environ['CONTEXT_AGENT_FILE_TEXT_ADDINS'] = 'external'
+		assert addins_lib.load_task_addins('file_text') == ['external instance']
+	finally:
+		addins_lib.entry_points = original_entry_points
+		if original_setting is None:
+			os.environ.pop('CONTEXT_AGENT_FILE_TEXT_ADDINS', None)
+		else:
+			os.environ['CONTEXT_AGENT_FILE_TEXT_ADDINS'] = original_setting
+
+
+def test_missing_poppler_executable_uses_assistant():
+	nc = _FakeAsyncNc(content_type=PDF)
+	original_access = files_lib.os.access
+	original_setting = os.environ.get('CONTEXT_AGENT_FILE_TEXT_ADDINS')
+	files_lib.os.access = lambda path, mode: False
+	os.environ['CONTEXT_AGENT_FILE_TEXT_ADDINS'] = 'poppler'
+	try:
+		assert _get_file_content(nc, '/Documents/minutes.pdf') == 'The minutes'
+	finally:
+		files_lib.os.access = original_access
+		if original_setting is None:
+			os.environ.pop('CONTEXT_AGENT_FILE_TEXT_ADDINS', None)
+		else:
+			os.environ['CONTEXT_AGENT_FILE_TEXT_ADDINS'] = original_setting
+	assert ('OCS', 'POST', {'filePath': '/Documents/minutes.pdf'}) in nc.calls
+
+
+def _sample_pdf():
+	stream = b'BT /F1 12 Tf 20 100 Td (Hello add-in) Tj ET'
+	objects = (
+		b'<< /Type /Catalog /Pages 2 0 R >>',
+		b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+		b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] '
+		b'/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+		b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+		b'<< /Length ' + str(len(stream)).encode() + b' >>\nstream\n' + stream + b'\nendstream',
+	)
+	document = b'%PDF-1.4\n'
+	offsets = [0]
+	for index, body in enumerate(objects, start=1):
+		offsets.append(len(document))
+		document += f'{index} 0 obj\n'.encode() + body + b'\nendobj\n'
+	xref_offset = len(document)
+	document += f'xref\n0 {len(offsets)}\n0000000000 65535 f \n'.encode()
+	document += b''.join(f'{offset:010d} 00000 n \n'.encode() for offset in offsets[1:])
+	document += f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n'.encode()
+	return document
+
+
+def test_poppler_extracts_text_when_installed():
+	if not os.access(files_lib.PDFTOTEXT_PATH, os.X_OK):
+		return
+	text = asyncio.run(files_lib.PopplerPdfTextAddin().extract(_sample_pdf()))
+	assert 'Hello add-in' in text, text
+
+
+def test_addin_output_limit_is_terminal():
+	nc = _FakeAsyncNc(content_type=PDF)
+	original = files_lib.MAX_ADDIN_TEXT_SIZE
+	files_lib.MAX_ADDIN_TEXT_SIZE = 8
+	try:
+		result = _with_addins(nc, [_FakeAddin('Much longer text')])
+	finally:
+		files_lib.MAX_ADDIN_TEXT_SIZE = original
+	assert result == 'Failed to read the file: Document text exceeds the add-in output limit', result
+	assert not any(call[0] == 'OCS' for call in nc.calls)
+
+
+def test_addin_uses_same_search_path():
+	nc = _FakeAsyncNc(content_type=PDF)
+	nc.raw_body = b'%PDF-1.4\n'
+	originals = files_lib.AsyncFilesAPI, files_lib.load_task_addins
+	files_lib.AsyncFilesAPI = lambda session: _FakeAddinFiles(nc)
+	files_lib.load_task_addins = lambda task, builtins: [_FakeAddin('Budget approved')]
+	try:
+		assert asyncio.run(files_lib._read_searchable_text(nc, _node(PDF, 1000))) == 'Budget approved'
+	finally:
+		files_lib.AsyncFilesAPI, files_lib.load_task_addins = originals
+	assert not any(call[0] == 'OCS' for call in nc.calls)
+
+
+class _FakeProcess:
+	def __init__(self, returncode):
+		self.returncode = returncode
+		self.killed = False
+
+	def kill(self):
+		self.killed = True
+		self.returncode = -9
+
+	async def wait(self):
+		return self.returncode
+
+
+def test_poppler_permission_exit_is_terminal():
+	process = _FakeProcess(3)
+	captured = []
+
+	async def create_process(*args, **kwargs):
+		captured.extend(args)
+		return process
+
+	async def read_limited(process, document):
+		return b''
+
+	originals = files_lib.asyncio.create_subprocess_exec, files_lib.PopplerPdfTextAddin._read_limited
+	files_lib.asyncio.create_subprocess_exec = create_process
+	files_lib.PopplerPdfTextAddin._read_limited = staticmethod(read_limited)
+	try:
+		try:
+			asyncio.run(files_lib.PopplerPdfTextAddin().extract(b'%PDF-1.4\n'))
+		except files_lib.AddinPermissionDenied:
+			pass
+		else:
+			raise AssertionError('permission failure was ignored')
+	finally:
+		files_lib.asyncio.create_subprocess_exec, files_lib.PopplerPdfTextAddin._read_limited = originals
+	assert captured == [files_lib.PDFTOTEXT_PATH, '-enc', 'UTF-8', '-layout', '-', '-']
+
+
+def test_poppler_timeout_kills_child():
+	process = _FakeProcess(None)
+
+	async def create_process(*args, **kwargs):
+		return process
+
+	async def read_limited(process, document):
+		raise TimeoutError
+
+	originals = files_lib.asyncio.create_subprocess_exec, files_lib.PopplerPdfTextAddin._read_limited
+	files_lib.asyncio.create_subprocess_exec = create_process
+	files_lib.PopplerPdfTextAddin._read_limited = staticmethod(read_limited)
+	try:
+		try:
+			asyncio.run(files_lib.PopplerPdfTextAddin().extract(b'%PDF-1.4\n'))
+		except files_lib.AddinLimitExceeded:
+			pass
+		else:
+			raise AssertionError('timeout was ignored')
+	finally:
+		files_lib.asyncio.create_subprocess_exec, files_lib.PopplerPdfTextAddin._read_limited = originals
+	assert process.killed
+
+
 if __name__ == '__main__':
 	for name, fn in list(globals().items()):
 		if name.startswith('test_') and callable(fn):

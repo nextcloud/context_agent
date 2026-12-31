@@ -50,6 +50,11 @@ jobs:
           # pipx's bin dir is not on PATH on our runners
           echo "$(pipx environment --value PIPX_BIN_DIR)" >> "$GITHUB_PATH"
 
+      - name: Install optional PDF test tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
       - name: Install dependencies
         run: |
           poetry install
