@@ -15,6 +15,9 @@ with every request, so they come off the budget first. The conversation gets the
   are its earlier tool results shortened and the budget is shared out among the tool
   results the model has not answered yet. If that is not enough, tool results are left
   out, oldest first, as a request over the budget is likely to fail altogether.
+- For opted-in tools, remember the initial display limit by message id.
+  With recall enabled, size earlier turns using these limits before applying pressure.
+  Pressure can still shorten the result further or remove its turn.
 - If the conversation does not fit, tool results of earlier turns are shortened, keeping
   their beginning and their end, oldest turn first, until it does.
 - If the conversation still does not fit, whole turns are dropped, oldest first, so a
@@ -22,11 +25,12 @@ with every request, so they come off the budget first. The conversation gets the
   remaining turns, only the tool results that still do not fit are shortened.
 """
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from langchain_core.messages import AIMessage, BaseMessage
 
 from ex_app.lib.nc_model import extract_file_ids, extract_text_content
+from ex_app.lib.result_recall import numbered_rows, uniform_series
 
 # Rough average for the languages and JSON the model gets to see
 CHARS_PER_TOKEN = 4
@@ -212,12 +216,9 @@ def _omit_tool_message(message: BaseMessage, can_refetch: bool = True) -> BaseMe
 	return omitted if message_size(omitted) < message_size(message) else message
 
 
-def _compact_old_turn(turn: list[BaseMessage]) -> list[BaseMessage]:
-	return [_truncate_tool_message(message, OLD_TOOL_OUTPUT_MAX_LENGTH) for message in turn]
-
-
 def _shorten_until_fits(
 		turns: list[list[BaseMessage]], fixed_size: int, budget_chars: int,
+		visible: list[list[BaseMessage]],
 ) -> tuple[list[list[BaseMessage]], list[int], int]:
 	"""Shorten the tool results of earlier turns until they fit into the budget along with fixed_size
 
@@ -225,13 +226,18 @@ def _shorten_until_fits(
 	oldest are shortened first. Returns the turns, their sizes and the total size, which is
 	still over the budget if shortening all of them is not enough.
 	"""
-	shortened = list(turns)
-	sizes = [_turn_size(turn) for turn in turns]
+	# Use the original turn when applying stronger pressure, avoiding nested omission markers.
+	shortened = list(visible)
+	sizes = [_turn_size(turn) for turn in visible]
 	total = sum(sizes) + fixed_size
 	for i, turn in enumerate(turns):
 		if total <= budget_chars:
 			break
-		shortened[i] = _compact_old_turn(turn)
+		shortened[i] = [
+			shown if shown is not original and message_size(shown) <= OLD_TOOL_OUTPUT_MAX_LENGTH
+			else _truncate_tool_message(original, OLD_TOOL_OUTPUT_MAX_LENGTH, can_refetch=shown is original)
+			for original, shown in zip(turn, visible[i])
+		]
 		total -= sizes[i]
 		sizes[i] = _turn_size(shortened[i])
 		total += sizes[i]
@@ -253,12 +259,34 @@ def _share_out(sizes: list[int], total: int, floor: int, ceiling: int) -> list[i
 	return shares
 
 
-def _compact_current_turn(turn: list[BaseMessage], budget_chars: int) -> list[BaseMessage]:
+def _compact_current_turn(
+		turn: list[BaseMessage], budget_chars: int, caps: dict[str, int], previous: dict[str, int],
+		sources: set[str],
+) -> list[BaseMessage]:
 	# A single tool result must not take up the whole budget
 	max_result_chars = budget_chars // 2
-	capped = [_truncate_tool_message(message, max_result_chars, can_refetch=False) for message in turn]
+
+	capped = []
+	for message in turn:
+		limit = max_result_chars
+		eligible = (message.type == 'tool' and message.name in sources and message.id
+		            and getattr(message, 'status', None) != 'error' and isinstance(message.content, str))
+		if eligible and message.id in previous:
+			limit = min(limit, previous[message.id])
+		elif eligible and message_size(message) > budget_chars:
+			# Keep the normal preview for variable data. A smaller first view is
+			# reserved for repetitions with a single consecutive record number.
+			eligible = numbered_rows(message.content)
+			if eligible and uniform_series(message.content):
+				limit = OLD_TOOL_OUTPUT_MAX_LENGTH
+		shown = _truncate_tool_message(message, limit, can_refetch=False)
+		if eligible and shown is not message:
+			caps[message.id] = limit
+		capped.append(shown)
 	if _turn_size(capped) <= budget_chars:
 		return capped
+	# Temporary cuts under parallel tool pressure are not durable limits.
+	caps.clear()
 	# The earlier tool results of the turn, which the model has already seen, are shortened
 	last_ai = max((i for i, message in enumerate(turn) if message.type == 'ai'), default=-1)
 	compacted = [
@@ -299,6 +327,8 @@ class ContextSelection:
 	kept: list[BaseMessage]
 	# The rest of the conversation as it is sent to the model, with shortened tool results
 	model_messages: list[BaseMessage]
+	# Only limits, never a second copy of tool output in the checkpoint
+	tool_result_caps: dict[str, int] = field(default_factory=dict)
 
 
 def conversation_budget(budget_tokens: int, reserved_chars: int = 0) -> int:
@@ -309,7 +339,10 @@ def conversation_budget(budget_tokens: int, reserved_chars: int = 0) -> int:
 	return max(budget_tokens * CHARS_PER_TOKEN - reserved_chars, MIN_CONTEXT_BUDGET * CHARS_PER_TOKEN)
 
 
-def select_context(messages: list[BaseMessage], budget_tokens: int, reserved_chars: int = 0) -> ContextSelection:
+def select_context(
+		messages: list[BaseMessage], budget_tokens: int, reserved_chars: int = 0,
+		previous_caps: dict[str, int] | None = None, recall_sources: set[str] | None = None,
+) -> ContextSelection:
 	"""Pick the part of the conversation that is sent to the model
 
 	Together with the reserved_chars sent along with it, it stays within the budget, unless
@@ -321,10 +354,24 @@ def select_context(messages: list[BaseMessage], budget_tokens: int, reserved_cha
 		return ContextSelection([], [], [])
 
 	older, current = turns[:-1], turns[-1]
-	current_compacted = _compact_current_turn(current, budget_chars)
+	caps: dict[str, int] = {}
+	previous = dict(previous_caps or {})
+	current_compacted = _compact_current_turn(current, budget_chars, caps, previous, recall_sources or set())
 	current_size = _turn_size(current_compacted)
 
-	older_compacted, sizes, total = _shorten_until_fits(older, current_size, budget_chars)
+	# Once an oversized result becomes history, use the usual old-result ceiling.
+	# Never expand it later, even when the available space grows.
+	visible = older
+	if previous:
+		for turn in older:
+			for m in turn:
+				if m.id in previous and message_size(m) > budget_chars:
+					previous[m.id] = min(previous[m.id], OLD_TOOL_OUTPUT_MAX_LENGTH)
+		visible = [
+			[_truncate_tool_message(m, previous[m.id], can_refetch=False) if m.id in previous else m for m in turn]
+			for turn in older
+		]
+	older_compacted, sizes, total = _shorten_until_fits(older, current_size, budget_chars, visible)
 	first_kept = 0
 	if total > budget_chars:
 		while first_kept < len(older) and total > budget_chars * TRIM_TARGET:
@@ -333,13 +380,22 @@ def select_context(messages: list[BaseMessage], budget_tokens: int, reserved_cha
 		# The dropped turns made room, so only what the remaining turns still need is shortened. This is
 		# what the next step makes of them as well, so a tool result is not shortened in one request and
 		# sent in full in the next.
-		older_compacted, _, _ = _shorten_until_fits(older[first_kept:], current_size, budget_chars)
+		older_compacted, _, _ = _shorten_until_fits(older[first_kept:], current_size, budget_chars, visible[first_kept:])
 
-	return ContextSelection(
+	selection = ContextSelection(
 		dropped=[message for turn in older[:first_kept] for message in turn],
 		kept=[message for turn in older[first_kept:] for message in turn] + current,
 		model_messages=[message for turn in older_compacted for message in turn] + current_compacted,
+		tool_result_caps=caps,
 	)
+	if previous:
+		for index, (message, shown) in enumerate(zip(selection.kept, selection.model_messages)):
+			if message.id and message.id in previous:
+				limit = previous[message.id]
+				if index < len(selection.kept) - len(current) and message_size(shown) <= OLD_TOOL_OUTPUT_MAX_LENGTH:
+					limit = min(limit, OLD_TOOL_OUTPUT_MAX_LENGTH)
+				caps.setdefault(message.id, limit)
+	return selection
 
 
 def render_transcript(messages: list[BaseMessage], max_chars: int) -> str:
