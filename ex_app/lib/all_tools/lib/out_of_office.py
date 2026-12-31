@@ -43,6 +43,11 @@ def _not_now(first: date, now: datetime) -> str:
 	return 'upcoming' if now < datetime.combine(first, time(11), timezone.utc) else 'past'
 
 
+def _covers_everywhere(first: date, last: date, now: datetime) -> bool:
+	"""Whether now is within the period in every timezone, from UTC-12 to UTC+14."""
+	return datetime.combine(first, time(12), timezone.utc) <= now < datetime.combine(last, time(10), timezone.utc)
+
+
 async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetime) -> dict:
 	own_id = await nc.user
 	user_id = (user_id or '').strip() or own_id
@@ -78,6 +83,13 @@ async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetim
 	first, last = date.fromisoformat(absence['firstDay']), date.fromisoformat(absence['lastDay'])
 	# The server judges this in the absent user's timezone
 	in_effect = await _get(nc, user_id, '/now') is not None
+	if not in_effect and _covers_everywhere(first, last, now):
+		# The server keeps the absence of a deleted account, but says it is not in effect
+		return {
+			'user_id': user_id,
+			'state': 'unknown',
+			'note': 'An absence was found, but the user does not seem to exist any more. Do not report it.',
+		}
 	result = {
 		'user_id': user_id,
 		'state': 'absent_now' if in_effect else _not_now(first, now),
@@ -91,4 +103,7 @@ async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetim
 			'user_id': absence['replacementUserId'],
 			'name': absence.get('replacementUserDisplayName') or absence['replacementUserId'],
 		}
+	if not in_effect and user_id != own_id and await _account_id(nc, user_id) is None:
+		# Not conclusive: an admin can restrict which users can be looked up
+		result['note'] = 'The user could not be looked up, so this may be the absence of a deleted account.'
 	return result

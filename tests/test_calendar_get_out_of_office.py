@@ -147,6 +147,16 @@ def test_own_user_id_in_another_case_is_found():
 	assert (result['user_id'], result['state']) == ('me', 'absent_now'), result
 
 
+def test_absence_of_a_deleted_account_is_not_reported_as_real():
+	# The server keeps the absence, but /now does not answer for a user that is gone
+	result = _ask(_FakeNc({'carol': _absence('2026-12-28', '2027-01-29')}), 'carol')
+	assert result['state'] == 'unknown' and 'first_day' not in result, result
+	# Without a contradiction the user may exist and only be hidden from the current one
+	result = _ask(_FakeNc({'carol': _absence('2027-01-18', '2027-01-29')}), 'carol')
+	assert result['state'] == 'upcoming' and 'deleted account' in result['note'], result
+	assert 'note' not in _ask(_FakeNc({'bob': _absence('2027-01-18', '2027-01-29')}), 'bob')
+
+
 if __name__ == '__main__':
 	for test_name, test in list(globals().items()):
 		if test_name.startswith('test_'):
