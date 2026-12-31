@@ -133,6 +133,59 @@ def test_timed_event_keeps_tzid():
 	assert "VALUE=DATE" not in ics, ics
 
 
+def test_one_time_without_the_other_is_refused():
+	for given, missing in (("start_time", "end_time"), ("end_time", "start_time")):
+		for omitted in (None, ""):
+			try:
+				_schedule(**{given: "10:00 AM", missing: omitted})
+			except ValueError as exc:
+				assert f"{given} was passed without {missing}" in str(exc), exc
+				assert "ics" not in CAPTURED
+				continue
+			raise AssertionError(f"expected ValueError for {given} without {missing}")
+
+
+def test_end_not_after_start_is_refused():
+	for kwargs, expected in (
+		(
+			{"start_time": "11:30 PM", "end_time": "12:30 AM"},
+			"start on Thursday, 2026-12-17 at 11:30 PM and end on Thursday, 2026-12-17 at 12:30 AM",
+		),
+		({"start_time": "10:00 PM", "end_time": "12:00 AM"}, "ends at or after midnight, end_date is the next day"),
+		({"end_time": "10:00 AM"}, "it has to end after it starts"),
+		({"end_date": "2026-12-16"}, "end on Wednesday, 2026-12-16"),
+	):
+		try:
+			_timed(**kwargs)
+		except ValueError as exc:
+			assert expected in str(exc), exc
+			assert "ics" not in CAPTURED
+			continue
+		raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_all_day_event_ending_before_it_starts_is_refused():
+	try:
+		_schedule(start_date="2026-12-17", end_date="2026-12-16")
+	except ValueError as exc:
+		assert "end_date, Wednesday, 2026-12-16, is before start_date, Thursday, 2026-12-17" in str(exc), exc
+		assert "ics" not in CAPTURED
+		return
+	raise AssertionError("expected ValueError for an end_date before the start_date")
+
+
+def test_event_past_midnight_ends_on_the_next_day():
+	ics = _timed(start_time="11:30 PM", end_time="12:30 AM", end_date="2026-12-18")
+	assert "DTSTART;TZID=Europe/Berlin:20261217T233000" in ics, ics
+	assert "DTEND;TZID=Europe/Berlin:20261218T003000" in ics, ics
+
+
+def test_event_in_the_hour_skipped_by_the_clock_change_is_created():
+	ics = _timed(start_date="2027-03-28", end_date="2027-03-28", start_time="2:00 AM", end_time="3:00 AM")
+	assert "DTSTART;TZID=Europe/Berlin:20270328T020000" in ics, ics
+	assert "DTEND;TZID=Europe/Berlin:20270328T030000" in ics, ics
+
+
 def test_invalid_timezone_raises():
 	try:
 		_schedule(timezone="Not/AZone")

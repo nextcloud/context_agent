@@ -318,16 +318,37 @@ async def get_tools(nc: AsyncNextcloudApp):
 		timezone = timezone or user_timezone(ncSync)
 		tz = pytz.timezone(get_timezone(timezone))
 
+		# Without this, the one time given would be dropped and the event would take the whole day
+		if bool(start_time) != bool(end_time):
+			given, missing = ('start_time', 'end_time') if start_time else ('end_time', 'start_time')
+			raise ValueError(
+				f"{given} was passed without {missing}. Pass both for an event with times, or neither for an all-day event."
+			)
+
 		# Combine date and time
 		if start_time and end_time:
 			start_time = datetime.strptime(start_time, "%I:%M %p").time()
 			end_time = datetime.strptime(end_time, "%I:%M %p").time()
 
+			start_datetime = datetime.combine(start_date, start_time)
+			end_datetime = datetime.combine(end_date, end_time)
+			# Compared as local times: 2 AM and 3 AM are the same moment when the clocks go forward
+			if end_datetime <= start_datetime:
+				raise ValueError(
+					f"The event would start on {weekday_date(start_datetime)} at {_clock(start_datetime)} and end on"
+					f" {weekday_date(end_datetime)} at {_clock(end_datetime)}, but it has to end after it starts."
+					" For an event that ends at or after midnight, end_date is the next day."
+				)
 			# icalendar keeps the timezone as a TZID on datetime values
-			start_datetime = tz.localize(datetime.combine(start_date, start_time))
-			end_datetime = tz.localize(datetime.combine(end_date, end_time))
+			start_datetime = tz.localize(start_datetime)
+			end_datetime = tz.localize(end_datetime)
 			when = _when(start_datetime, end_datetime, tz)
 		else:
+			if end_date < start_date:
+				raise ValueError(
+					f"end_date, {weekday_date(end_date)}, is before start_date, {weekday_date(start_date)}."
+					" It is the last day of the event: for a single-day event, pass the same date for both."
+				)
 			# All-day events are DATE values; DTEND is exclusive, so the day after
 			start_datetime = start_date.date()
 			end_datetime = (end_date + timedelta(days=1)).date()
@@ -402,14 +423,15 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@confirmation_display(highlight=('title', 'start_date', 'start_time', 'recurrence_rule', 'attendees'))
 	async def schedule_event(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None, recurrence_rule: Optional[str] = None):
 		"""
-		Create a new event or meeting in a calendar. Omit start_time and end_time parameters to create an all-day event.
+		Create a new event or meeting in a calendar. Omit both start_time and end_time to create an all-day event, otherwise pass both.
 		:param calendar_name: The name of the calendar to add the event to
 		:param title: The title of the event
 		:param description: The description of the event
 		:param start_date: the start date of the event in the following form: YYYY-MM-DD e.g. '2024-12-01'
 		:param end_date: the last day of the event, inclusive: for a single-day event pass the
 			same date as start_date, for a two-day event starting '2024-12-01' pass '2024-12-02'
-			and not the exclusive '2024-12-03'. Form: YYYY-MM-DD e.g. '2024-12-01'
+			and not the exclusive '2024-12-03'. For an event that ends at or after midnight,
+			pass the next day. Form: YYYY-MM-DD e.g. '2024-12-01'
 		:param attendees: the list of attendees to add to the event (as email addresses)
 		:param start_time: the start time in the following form: HH:MM AM/PM e.g. '3:00 PM'
 		:param end_time: the end time in the following form: HH:MM AM/PM e.g. '4:00 PM'
