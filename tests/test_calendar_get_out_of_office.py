@@ -135,6 +135,12 @@ def test_absences_turned_off_are_not_taken_for_no_absence():
 	assert nc.paths == []
 
 
+def test_one_day_absence_in_new_zealand_is_past_once_it_has_ended():
+	# The day ends at 11:00 UTC there
+	nc = _FakeNc({'bob': _absence('2026-12-31', '2026-12-31')})
+	assert _ask(nc, 'bob', datetime(2026, 12, 31, 11, 30, tzinfo=timezone.utc))['state'] == 'past'
+
+
 if __name__ == '__main__':
 	for test_name, test in list(globals().items()):
 		if test_name.startswith('test_'):

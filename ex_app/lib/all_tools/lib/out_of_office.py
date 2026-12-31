@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """A user's out-of-office period, as set in their Nextcloud settings."""
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 from urllib.parse import quote
 
 from nc_py_api import AsyncNextcloudApp, NextcloudException
@@ -32,15 +32,15 @@ async def _account_id(nc: AsyncNextcloudApp, user_id: str) -> str | None:
 	return next((i for i in ids if i.casefold() == user_id.casefold()), None)
 
 
-def _not_now(first: date, last: date, now: datetime) -> str:
+def _not_now(first: date, now: datetime) -> str:
 	"""Whether a period the server says is not in effect is over or yet to come.
 
-	It starts and ends at midnight in the absent user's timezone, which is not known here. The middle of
-	the period is at least 12 hours from both, so comparing with it is right close to midnight too.
+	It starts at midnight in the absent user's timezone, which is not known here. By 11:00 UTC the first day
+	has begun everywhere from UTC-11 on, so a period that is not in effect after that is over. Before that it
+	has not begun, except for a single day in UTC+14, which ends at 10:00 UTC and is called upcoming for an
+	hour too long.
 	"""
-	start = datetime.combine(first, time(), timezone.utc)
-	end = datetime.combine(last + timedelta(days=1), time(), timezone.utc)
-	return 'upcoming' if now < start + (end - start) / 2 else 'past'
+	return 'upcoming' if now < datetime.combine(first, time(11), timezone.utc) else 'past'
 
 
 async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetime) -> dict:
@@ -77,7 +77,7 @@ async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetim
 	in_effect = await _get(nc, user_id, '/now') is not None
 	result = {
 		'user_id': user_id,
-		'state': 'absent_now' if in_effect else _not_now(first, last, now),
+		'state': 'absent_now' if in_effect else _not_now(first, now),
 		'first_day': weekday_date(first),
 		'last_day': weekday_date(last),
 		'status': absence.get('status') or None,
