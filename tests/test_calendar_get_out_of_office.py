@@ -157,6 +157,14 @@ def test_absence_of_a_deleted_account_is_not_reported_as_real():
 	assert 'note' not in _ask(_FakeNc({'bob': _absence('2027-01-18', '2027-01-29')}), 'bob')
 
 
+def test_dates_in_another_format_are_passed_on():
+	absences = {'bob': _absence('28.12.2026', '08.01.2027')}
+	result = _ask(_FakeNc(absences, in_effect=('bob',)), 'bob')
+	assert (result['state'], result['first_day'], result['last_day']) == ('absent_now', '28.12.2026', '08.01.2027')
+	result = _ask(_FakeNc(absences), 'bob')
+	assert result['state'] == 'unknown' and 'not absent now' in result['note'], result
+
+
 if __name__ == '__main__':
 	for test_name, test in list(globals().items()):
 		if test_name.startswith('test_'):

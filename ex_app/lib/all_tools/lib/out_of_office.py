@@ -9,6 +9,13 @@ from nc_py_api import AsyncNextcloudApp, NextcloudException
 from ex_app.lib.all_tools.lib.tz import weekday_date
 
 
+def _parse_day(value: str) -> date | None:
+	try:
+		return date.fromisoformat(value)
+	except ValueError:
+		return None
+
+
 async def _get(nc: AsyncNextcloudApp, user_id: str, suffix: str = '') -> dict | None:
 	try:
 		return await nc.ocs('GET', f"/ocs/v2.php/apps/dav/api/v1/outOfOffice/{quote(user_id, safe='')}{suffix}")
@@ -80,21 +87,26 @@ async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetim
 	if absence is None:
 		return {'user_id': user_id, 'state': 'none'}
 
-	first, last = date.fromisoformat(absence['firstDay']), date.fromisoformat(absence['lastDay'])
+	# The server stores the dates as they were sent to it, in any form PHP can read
+	first, last = _parse_day(absence['firstDay']), _parse_day(absence['lastDay'])
 	# The server judges this in the absent user's timezone
 	in_effect = await _get(nc, user_id, '/now') is not None
-	if not in_effect and _covers_everywhere(first, last, now):
+	if not in_effect and first and last and _covers_everywhere(first, last, now):
 		# The server keeps the absence of a deleted account, but says it is not in effect
 		return {
 			'user_id': user_id,
 			'state': 'unknown',
 			'note': 'An absence was found, but the user does not seem to exist any more. Do not report it.',
 		}
+	if in_effect:
+		state = 'absent_now'
+	else:
+		state = _not_now(first, now) if first else 'unknown'
 	result = {
 		'user_id': user_id,
-		'state': 'absent_now' if in_effect else _not_now(first, now),
-		'first_day': weekday_date(first),
-		'last_day': weekday_date(last),
+		'state': state,
+		'first_day': weekday_date(first) if first else absence['firstDay'],
+		'last_day': weekday_date(last) if last else absence['lastDay'],
 		'status': absence.get('status') or None,
 		'message': absence.get('message') or None,
 	}
@@ -103,7 +115,9 @@ async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetim
 			'user_id': absence['replacementUserId'],
 			'name': absence.get('replacementUserDisplayName') or absence['replacementUserId'],
 		}
-	if not in_effect and user_id != own_id and await _account_id(nc, user_id) is None:
+	if state == 'unknown':
+		result['note'] = 'The user is not absent now. The dates are in an unusual format; they may be past or upcoming.'
+	elif not in_effect and user_id != own_id and await _account_id(nc, user_id) is None:
 		# Not conclusive: an admin can restrict which users can be looked up
 		result['note'] = 'The user could not be looked up, so this may be the absence of a deleted account.'
 	return result
