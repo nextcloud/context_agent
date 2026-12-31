@@ -254,6 +254,10 @@ def test_bad_rules_are_refused_before_anything_is_created():
 		"FREQ=MONTHLY;BYDAY=-1TH",  # the last Thursday of December 2026 is the 31st, not the 17th
 		"FREQ=WEEKLY;COUNT=3;UNTIL=20270101",
 		"FREQ=WEEKLY;UNTIL=20261201",  # ends before the start
+		"FREQ=WEEKLY;COUNT=0",
+		"FREQ=WEEKLY;BYDAY=TH;COUNT=2;COUNT=3",  # each part only once
+		"FREQ=YEARLY;BYEASTER=0",  # a dateutil extension, not RFC 5545
+		"FREQ=WEEKLY;X-NAME=1",
 	):
 		try:
 			_timed(recurrence_rule=rule)
@@ -261,6 +265,43 @@ def test_bad_rules_are_refused_before_anything_is_created():
 			assert "ics" not in CAPTURED, rule
 			continue
 		raise AssertionError(f"expected ValueError for {rule!r}")
+
+
+def test_bad_rules_name_the_actual_problem():
+	for rule, expected in (
+		("FREQ=WEEKLY;COUNT=0", "COUNT of 1 or more"),
+		("FREQ=WEEKLY;BYDAY=TH;COUNT=2;COUNT=3", "COUNT more than once"),
+		("FREQ=YEARLY;BYEASTER=0", "BYEASTER, which is not an RFC 5545 rule part"),
+	):
+		try:
+			_timed(recurrence_rule=rule)
+		except ValueError as exc:
+			assert expected in str(exc), (rule, exc)
+			continue
+		raise AssertionError(f"expected ValueError for {rule!r}")
+
+
+def test_all_day_rule_with_a_time_of_day_is_refused():
+	# RFC 5545 forbids BYHOUR, BYMINUTE and BYSECOND next to a DATE DTSTART; without this check
+	# the message named the same day twice ("starts on Thursday ... first falls on Thursday")
+	try:
+		_schedule(start_date="2026-12-17", end_date="2026-12-17", recurrence_rule="FREQ=WEEKLY;BYDAY=TH;BYHOUR=10")
+	except ValueError as exc:
+		assert "sets BYHOUR, but an all-day event has no time of day" in str(exc), exc
+		assert "ics" not in CAPTURED
+		return
+	raise AssertionError("expected ValueError for BYHOUR on an all-day event")
+
+
+def test_all_day_start_off_the_rule_points_at_the_day_of_the_month():
+	# the mismatch comes from BYMONTHDAY, so pointing only at the weekday would mislead
+	try:
+		_schedule(start_date="2026-12-30", end_date="2026-12-30", recurrence_rule="FREQ=MONTHLY;BYMONTHDAY=31")
+	except ValueError as exc:
+		assert "Wednesday, 2026-12-30" in str(exc) and "Thursday, 2026-12-31" in str(exc), exc
+		assert "weekday and day of the month" in str(exc), exc
+		return
+	raise AssertionError("expected ValueError for a start date the rule does not fall on")
 
 
 def test_monthly_rule_on_a_numbered_weekday():
