@@ -59,6 +59,11 @@ class UserApp(AsyncNextcloudApp):
 TOOLS = {"alice": [alice_tool], "bob": [bob_tool]}
 
 
+
+async def offer_all_tools(nc):
+	"""These tests are about requests that offer every tool, see test_tool_groups.py for the others"""
+	return False
+
 def test_concurrent_react_keeps_users_apart():
 	scheduled = []
 
@@ -90,6 +95,7 @@ def test_concurrent_react_keeps_users_apart():
 		(agent, "get_tools", get_tools),
 		(agent, "get_confirmation_policy", get_confirmation_policy),
 		(agent, "get_context_budget", get_context_budget),
+		(agent, "get_tool_loading_on_demand", offer_all_tools),
 		(agent, "user_timezone_async", user_timezone_async),
 		(ChatWithNextcloud, "_schedule_task", schedule_task),
 	]

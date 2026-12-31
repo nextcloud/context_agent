@@ -14,6 +14,7 @@ from packaging.version import Version
 from ex_app.lib.all_tools.lib.impulse import MCP_ALWAYS_ALLOW_SETTING_ID, always_allow, from_mcp_annotations
 from ex_app.lib.all_tools.lib.url_guard import BlockedUrlError, PublicNetworkBackend, assert_public_url
 from ex_app.lib.logger import log
+from ex_app.lib.tools import TOOL_GROUP_METADATA_KEY
 from nc_py_api.ex_app import LogLvl
 import asyncio
 import traceback
@@ -88,6 +89,7 @@ async def get_admin_tools(nc: AsyncNextcloudApp):
 				elif name in trusted_servers:
 					from_mcp_annotations(tool.coroutine, tool.metadata)
 				tool.name = "mcp_" + tool.name
+				tool.metadata = {**(tool.metadata or {}), TOOL_GROUP_METADATA_KEY: "mcp_" + name}
 				tools.append(tool)
 		return tools
 	except Exception as e:
@@ -149,7 +151,7 @@ async def get_user_tools(nc: AsyncNextcloudApp):
 				continue
 			tool.name = name
 			tool.description = (tool.description or "")[:MAX_USER_TOOL_DESCRIPTION_LENGTH]
-			tool.metadata = {**(tool.metadata or {}), USER_SERVER_METADATA_KEY: key}
+			tool.metadata = {**(tool.metadata or {}), USER_SERVER_METADATA_KEY: key, TOOL_GROUP_METADATA_KEY: USER_TOOL_PREFIX + key}
 			taken_names.add(name)
 			tools.append(tool)
 	return tools
