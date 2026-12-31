@@ -18,6 +18,24 @@ from ex_app.lib.all_tools.lib.impulse import (
 from ex_app.lib.all_tools.lib.session import nc_request
 
 
+def read_answer(response):
+	"""What Tables answered, or an error with the reason it gave when the request failed"""
+	if response.status_code >= 400:
+		# a table that does not exist is answered with an empty body
+		try:
+			body = response.json()
+		except ValueError:
+			body = None
+		message = body.get('message') if isinstance(body, dict) else None
+		error = ValueError(f'The Tables request failed with HTTP {response.status_code}: {message or response.reason}')
+		# The status lets the agent tell a busy server from a wrong call. Tables also
+		# answers 500 when a row does not exist, so that one says nothing about the server.
+		if response.status_code != 500:
+			error.status_code = response.status_code
+		raise error
+	return response.json()
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 
 	TABLES_API = f"{nc.app_cfg.endpoint}/index.php/apps/tables/api/1"
@@ -25,7 +43,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 
 	async def tables_get(path):
 		response = await nc_request(nc, 'GET', f"{TABLES_API}{path}", headers=TABLES_HEADERS)
-		return response.json()
+		return read_answer(response)
 
 	async def table_share_radius(table_id):
 		"""Who the table was shared out to, by receiver type."""
@@ -128,7 +146,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'GET', f"{nc.app_cfg.endpoint}/index.php/apps/tables/api/1/tables",
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -153,7 +171,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json=payload,
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(table_radius)
@@ -182,7 +200,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json=payload,
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(table_radius)
@@ -201,7 +219,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'DELETE', f"{nc.app_cfg.endpoint}/index.php/apps/tables/api/1/tables/{table_id}",
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	# --- Columns ---
 
@@ -219,7 +237,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'GET', f"{nc.app_cfg.endpoint}/index.php/apps/tables/api/1/tables/{table_id}/columns",
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(table_radius)
@@ -333,7 +351,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json=payload,
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(column_radius)
@@ -396,7 +414,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json=payload,
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(column_radius)
@@ -415,7 +433,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'DELETE', f"{nc.app_cfg.endpoint}/index.php/apps/tables/api/1/columns/{column_id}",
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	# --- Rows ---
 
@@ -443,7 +461,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			params=params,
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(table_radius)
@@ -479,7 +497,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json={'data': parsed_data},
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(row_radius)
@@ -515,7 +533,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 			json=payload,
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	@tool
 	@impulse(row_radius)
@@ -534,7 +552,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'DELETE', f"{nc.app_cfg.endpoint}/index.php/apps/tables/api/1/rows/{row_id}",
 			headers={"Content-Type": "application/json", "OCS-APIREQUEST": "true"},
 		)
-		return json.dumps(response.json())
+		return json.dumps(read_answer(response))
 
 	return [
 		list_tables,
