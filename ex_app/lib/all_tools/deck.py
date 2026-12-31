@@ -320,11 +320,20 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def card_place_label(card_id):
 		"""Name a card that is given without its board and stack, as the comment tools do."""
 		card_id = int(card_id)
-		place = (await card_map(card_id))['places'].get(card_id)
+		cache = await card_map(card_id)
+		place = cache['places'].get(card_id)
 		if place is None:
 			raise ValueError(f'No board holds a card with id {card_id!r}')
 		# The map only knows where the card is; its name is looked up, and so is whether it is still there.
-		return await card_label(*place, card_id)
+		try:
+			return await card_label(*place, card_id)
+		except ValueError:
+			# The card may have been moved since the map was filled in, so look once more.
+			await refresh_card_radii(cache)
+			new_place = cache['places'].get(card_id)
+			if new_place in (None, place):
+				raise
+			return await card_label(*new_place, card_id)
 
 	async def find_comment(card_id, comment_id):
 		"""Deck has no endpoint for a single comment, so look it up among those of the card."""

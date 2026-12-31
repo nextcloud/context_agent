@@ -12,6 +12,7 @@ import asyncio
 import os
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -191,6 +192,26 @@ def test_a_new_comment_names_the_card_and_what_it_answers():
 	assert _label('add_card_comment', card_id=10, message='Hi') == CARD
 	label = _label('add_card_comment', card_id=10, message='Hi', parent_id=7)
 	assert label == {'comment': 'Comment 7', 'author': 'Bob Builder', **CARD}, label
+
+
+def test_a_card_that_was_just_moved_is_named_in_its_new_stack():
+	tool = _tools()['add_card_comment']
+	moved = {
+		'/boards/5/stacks': [
+			{'id': 1, 'title': 'To do', 'boardId': 5},
+			{'id': 2, 'title': 'Done', 'boardId': 5, 'cards': [{'id': 10}]},
+		],
+		# Deck finds the card by its id, whatever stack it is asked for under
+		'/boards/5/stacks/1/cards/10': {'id': 10, 'title': 'Fix login', 'stackId': 2},
+		'/boards/5/stacks/2/cards/10': {'id': 10, 'title': 'Fix login', 'stackId': 2},
+	}
+
+	async def run():
+		before = await describe_tool_call(tool, {'card_id': 10, 'message': 'Hi'})
+		with mock.patch.dict(ROUTES, moved):
+			return before, await describe_tool_call(tool, {'card_id': 10, 'message': 'Hi'})
+
+	assert asyncio.run(run()) == (CARD, {**CARD, 'stack': 'Done'})
 
 
 def test_unknown_comment_or_card_gives_no_label():

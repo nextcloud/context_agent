@@ -640,7 +640,8 @@ END:VCALENDAR
 
 	def task_label_sync(calendar_name: str, task_uid: str):
 		calendar = {cal.name: cal for cal in ncSync.cal.principal().calendars()}[calendar_name]
-		for todo in calendar.todos():
+		# with the completed ones, as in the tools that act on them
+		for todo in calendar.get_todos(include_completed=True):
 			try:
 				tasks = Calendar(todo.data).todos
 			except Exception:  # noqa: BLE001 - one task that cannot be read must not hide the others

@@ -22,19 +22,29 @@ from ex_app.lib.all_tools.lib.impulse import describe_tool_call  # noqa: E402
 TASK_TOOLS = ('complete_task', 'update_task', 'delete_task')
 
 
-def _todo(uid, title):
+def _todo(uid, title, status='NEEDS-ACTION'):
 	return SimpleNamespace(data='\r\n'.join([
 		'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//test//test//EN',
-		'BEGIN:VTODO', f'UID:{uid}', 'DTSTAMP:20260101T000000Z', *([f'SUMMARY:{title}'] if title else []), 'END:VTODO',
+		'BEGIN:VTODO', f'UID:{uid}', 'DTSTAMP:20260101T000000Z', *([f'SUMMARY:{title}'] if title else []),
+		f'STATUS:{status}', 'END:VTODO',
 		'END:VCALENDAR', '',
 	]))
 
 
+def _calendar(name, *todos):
+	def get_todos(include_completed=False):
+		# like caldav, which leaves completed tasks out unless asked for them
+		return [todo for todo in todos if include_completed or 'STATUS:COMPLETED' not in todo.data]
+
+	return SimpleNamespace(name=name, get_todos=get_todos, todos=get_todos)
+
+
 CALENDARS = [
-	SimpleNamespace(name='Personal', todos=lambda: [
-		SimpleNamespace(data='not a calendar'), _todo('uid-1', 'Buy milk'), _todo('uid-2', 'Call Alice'), _todo('uid-3', None),
-	]),
-	SimpleNamespace(name='Work', todos=lambda: [_todo('uid-4', 'Write report')]),
+	_calendar(
+		'Personal', SimpleNamespace(data='not a calendar'), _todo('uid-1', 'Buy milk'), _todo('uid-2', 'Call Alice'),
+		_todo('uid-3', None), _todo('uid-5', 'Pay rent', 'COMPLETED'),
+	),
+	_calendar('Work', _todo('uid-4', 'Write report')),
 ]
 
 
@@ -65,6 +75,11 @@ def test_task_tools_name_the_task_by_its_current_title():
 	for name in TASK_TOOLS:
 		label = _label(name, calendar_name='Personal', task_uid='uid-2', title='Something else')
 		assert label == {'task': 'Call Alice'}, (name, label)
+
+
+def test_completed_tasks_are_named_too():
+	for name in TASK_TOOLS:
+		assert _label(name, calendar_name='Personal', task_uid='uid-5') == {'task': 'Pay rent'}, name
 
 
 def test_a_task_is_only_named_in_the_calendar_the_call_acts_on():
