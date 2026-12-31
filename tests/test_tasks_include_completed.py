@@ -39,7 +39,7 @@ class _FakeTodo:
 		self.deleted = False
 		self.saved = 0
 
-	def save(self):
+	def save(self, **kwargs):
 		self.saved += 1
 
 	def delete(self):

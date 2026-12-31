@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from dateutil.rrule import rrulestr
 from niquests import ConnectionError, Timeout
 import pytz
-from icalendar import Event as ICalendarEvent, vCalAddress, vRecur, vText
+from icalendar import Calendar as ICalCalendar, Event as ICalendarEvent, vCalAddress, vRecur, vText
 from ics import Calendar, Todo
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
@@ -128,6 +128,129 @@ def _recurrence_until(value: date | datetime, timed: bool, tz) -> date | datetim
 		# a bare date: the event may still take place on that day
 		moment = tz.localize(datetime(value.year, value.month, value.day, 23, 59, 59))
 	return moment.astimezone(pytz.UTC)
+
+
+def _matching_vtodos(ical_data: str, task_uid: str):
+	"""(parsed calendar, VTODO components carrying task_uid), or None.
+
+	A recurring task stores one master VTODO (with the RRULE) plus one
+	exception VTODO per moved occurrence, all sharing the UID. Parse with
+	icalendar: ics.Calendar.todos keeps a single todo per UID, so an update
+	written through it reaches only one component — the caldav client then
+	merges it into the series, and the master keeps its old title, dates
+	and status while the tool reports success.
+	"""
+	parsed_cal = ICalCalendar.from_ical(ical_data)
+	matches = [
+		component
+		for component in parsed_cal.walk('VTODO')
+		if str(component.get('uid', '')) == task_uid
+	]
+	return (parsed_cal, matches) if matches else None
+
+
+def _set_property(component, name: str, value) -> None:
+	"""Replace a single-valued property (or set it when absent)."""
+	if name in component:
+		del component[name]
+	component.add(name, value)
+
+
+def _rewrite_temporal(component, name: str, value) -> None:
+	"""Replace a temporal property, keeping parameters such as
+	RANGE=THISANDFUTURE that a delete-and-re-add would drop. VALUE and TZID
+	are not carried over: they are derived from the new value."""
+	if name not in component:
+		return
+	extra = {key: val for key, val in component[name].params.items() if key not in ('VALUE', 'TZID')}
+	del component[name]
+	component.add(name, value)
+	for key, val in extra.items():
+		component[name].params[key] = val
+
+
+def _shift_temporal(component, name: str, delta) -> None:
+	"""Shift a temporal property by a delta."""
+	if name not in component:
+		return
+	_rewrite_temporal(component, name, component.decoded(name) + delta)
+
+
+def _wall_shift(value, delta, tz):
+	"""A temporal value shifted by a wall-clock delta measured in the series
+	timezone: the wall clock moves by the delta whatever the storage offset
+	does across a daylight-saving transition, and the value keeps its own
+	timezone representation. A date promotes to a datetime first — plain
+	date arithmetic would truncate the sub-day part of the delta."""
+	if isinstance(value, datetime):
+		if value.tzinfo is None:
+			return value + delta
+		wall = value.astimezone(tz).replace(tzinfo=None) + delta
+		try:
+			shifted = tz.localize(wall, is_dst=None)
+		except pytz.exceptions.AmbiguousTimeError:
+			# a repeated clock time resolves to the first instant it names
+			# (RFC 5545), which is the daylight-saving one on a fall-back
+			shifted = tz.localize(wall, is_dst=True)
+		except pytz.exceptions.NonExistentTimeError:
+			shifted = tz.localize(wall, is_dst=False)
+		return shifted.astimezone(value.tzinfo)
+	return datetime.combine(value, datetime.min.time()) + delta
+
+
+def _local_naive(value, tz) -> datetime:
+	"""Wall clock of a temporal value in the series timezone, as a naive
+	datetime. Recurrence positions live in wall-clock time: arithmetic in
+	this space is immune to daylight-saving transitions, unlike the
+	absolute-time arithmetic aware values would measure."""
+	if not isinstance(value, datetime):
+		return datetime.combine(value, datetime.min.time())
+	if value.tzinfo is None:
+		return value
+	return value.astimezone(tz).replace(tzinfo=None)
+
+
+def _match_type(value, reference, tz):
+	"""value converted to the value type of reference: a plain date when the
+	reference is one, a localized datetime when it is not. RFC 5545 wants
+	DTSTART, DUE and RECURRENCE-ID of a series in one type, and CalDAV
+	rejects mixed components with a 415."""
+	reference_is_date = not isinstance(reference, datetime)
+	if isinstance(value, datetime):
+		if reference_is_date:
+			if value.tzinfo is not None:
+				return value.astimezone(tz).date()
+			return value.date()
+		if value.tzinfo is None:
+			return tz.localize(value)
+		return value
+	if reference_is_date:
+		return value
+	return tz.localize(datetime.combine(value, datetime.min.time()))
+
+
+def _series_positions(rrule_str: str, anchor: datetime, low: datetime, high: datetime, tz):
+	"""Positions the series rule generates within [low, high] — the positions
+	the recurrence id of an exception can attach to. Empty when the rule
+	cannot be expanded (the caller then leaves ids untouched). An aware UTC
+	UNTIL is rewritten into the series wall frame first: dateutil refuses a
+	timezone-free expansion otherwise, and ordering wall clocks through one
+	timezone is the same ordering as the absolute instants."""
+	until_utc = re.search(r'UNTIL=(\d{8}T\d{6})Z', rrule_str)
+	if until_utc:
+		cutoff = pytz.UTC.localize(datetime.strptime(until_utc.group(1), '%Y%m%dT%H%M%S'))
+		wall = cutoff.astimezone(tz).strftime('%Y%m%dT%H%M%S')
+		rrule_str = rrule_str[:until_utc.start(1)] + wall + rrule_str[until_utc.end(1) + 1:]
+	# a date-only cutoff includes its whole final day — expanding it as
+	# midnight would drop a timed occurrence landing later that day, while
+	# the saved rule (converted to the day's end) keeps it
+	until_date = re.search(r'UNTIL=(\d{8})(?!T)', rrule_str)
+	if until_date:
+		rrule_str = rrule_str[:until_date.start(1)] + until_date.group(1) + 'T235959' + rrule_str[until_date.end(1):]
+	try:
+		return rrulestr(rrule_str, dtstart=anchor).between(low, high, inc=True)
+	except (ValueError, TypeError):
+		return []
 
 
 def _clock(moment: datetime) -> str:
@@ -621,25 +744,49 @@ END:VCALENDAR
 		for cal in calendars_to_check:
 			todos = cal.get_todos(include_completed=include_completed)
 			for todo in todos:
-				# Parse the todo data using ics library
 				try:
-					ical_data = todo.data
-					parsed_cal = Calendar(ical_data)
-
-					for ics_todo in parsed_cal.todos:
-						task_data = {
-							'calendar': cal.name,
-							'summary': ics_todo.name or '',
-							'uid': ics_todo.uid or '',
-							'status': ics_todo.status or 'NEEDS-ACTION',
-							'due': str(ics_todo.due) if ics_todo.due else None,
-							'priority': ics_todo.priority,
-							'description': ics_todo.description or '',
-						}
-						tasks.append(task_data)
-				except:
-					# Fallback if parsing fails
+					parsed_cal = ICalCalendar.from_ical(todo.data)
+				except Exception:
 					continue
+
+				# A recurring series is several VTODOs sharing one UID: the master
+				# (with the RRULE) plus one exception per moved occurrence. ics keeps
+				# the last component per UID, so an exception would shadow the master
+				# and the series would list with the exception's status and deadline.
+				by_uid = {}
+				for component in parsed_cal.walk('VTODO'):
+					uid = str(component.get('uid', ''))
+					group = by_uid.setdefault(uid, {'master': None, 'first': None})
+					if group['first'] is None:
+						group['first'] = component
+					if component.get('recurrence-id') is None:
+						group['master'] = component
+
+				for uid, group in by_uid.items():
+					# Without a master (a resource holding only exceptions) the first
+					# component still represents the series better than nothing
+					component = group['master'] or group['first']
+					# .end is the explicit DUE or DTSTART + DURATION computed — a
+					# duration-based task has a deadline like any other. Read it only
+					# when one of them is present: otherwise .end falls back to DTSTART
+					# and the task would list with a deadline it does not have.
+					# Malformed temporal data reads as no deadline rather than hiding the task
+					try:
+						end = component.end if component.get('due') is not None or component.get('duration') is not None else None
+					except Exception:
+						end = None
+					task_data = {
+						'calendar': cal.name,
+						'summary': str(component.get('summary', '')),
+						'uid': uid,
+						# status values are case-insensitive per RFC 5545 but the
+						# filter compares uppercase, so normalize on read
+						'status': str(component.get('status', 'NEEDS-ACTION')).upper(),
+						'due': end.isoformat() if end else None,
+						'priority': component.get('priority'),
+						'description': str(component.get('description', '')),
+					}
+					tasks.append(task_data)
 
 		return tasks
 
@@ -667,25 +814,33 @@ END:VCALENDAR
 
 		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
-			# Parse the todo data using ics library
 			try:
-				ical_data = todo.data
-				parsed_cal = Calendar(ical_data)
+				found = _matching_vtodos(todo.data, task_uid)
+				if found is None:
+					continue
+				parsed_cal, components = found
+				# every component of the UID completes: the master closes the
+				# series and a moved occurrence is done too. One already
+				# completed keeps its original completion timestamp.
+				now = datetime.now(timezone.utc)
+				changed = False
+				for component in components:
+					if component.get('status') == 'COMPLETED':
+						continue
+					_set_property(component, 'status', 'COMPLETED')
+					_set_property(component, 'completed', now)
+					changed = True
+				# completing what is already done is a no-op: identical data
+				# is not written back, and the timestamps stay as they were
+				if not changed:
+					return True
 
-				for ics_todo in parsed_cal.todos:
-					if ics_todo.uid == task_uid:
-						if ics_todo.status == 'COMPLETED':
-							# Already completed: keep the original completion timestamp
-							return True
-
-						# Mark as completed
-						ics_todo.status = 'COMPLETED'
-						ics_todo.completed = datetime.now(timezone.utc)
-
-						# Serialize and save
-						todo.data = str(parsed_cal)
-						todo.save()
-						return True
+				# Serialize and save: the data holds the full series, writing a
+				# single recurrence would make the client library fetch and merge
+				# instead of storing the resource as-is
+				todo.data = parsed_cal.to_ical().decode()
+				todo.save(only_this_recurrence=False)
+				return True
 			except:
 				continue
 
@@ -714,36 +869,167 @@ END:VCALENDAR
 
 		todos = calendar.get_todos(include_completed=True)
 		for todo in todos:
-			# Parse the todo data using ics library
 			try:
-				ical_data = todo.data
-				parsed_cal = Calendar(ical_data)
+				found = _matching_vtodos(todo.data, task_uid)
+				if found is None:
+					continue
+				parsed_cal, components = found
+				# the update applies to every component of the UID: shared
+				# fields stay consistent across the series, and exception
+				# VTODOs keep their RECURRENCE-ID anchoring
+				# The master carries the series schedule: it takes the new
+				# absolute deadline. Exceptions record deliberately moved
+				# occurrences, so they shift along when their target occurrence
+				# still exists in the moved series instead of inheriting the
+				# master's exact date.
+				master = next((c for c in components if c.get('recurrence-id') is None), None)
+				due_delta = None
+				# a series anchored on DUE rather than DTSTART regenerates its
+				# occurrences from the master's deadline: moving the deadline moves
+				# the positions exceptions can attach to
+				rrule_str = None
+				if master is not None and 'dtstart' not in master and 'rrule' in master:
+					try:
+						rrule_str = master['rrule'].to_ical().decode()
+					except (AttributeError, UnicodeDecodeError):
+						rrule_str = None
 
-				for ics_todo in parsed_cal.todos:
-					if ics_todo.uid == task_uid:
-						# Update fields if provided
-						if title:
-							ics_todo.name = title
-						if description:
-							ics_todo.description = description
-						if priority is not None:
-							ics_todo.priority = priority
-						if due_date:
-							parsed_date = datetime.strptime(due_date, "%Y-%m-%d")
-							if due_time:
-								parsed_time = datetime.strptime(due_time, "%I:%M %p").time()
-								due_datetime = datetime.combine(parsed_date, parsed_time)
+				if due_date:
+					parsed_date = datetime.strptime(due_date, "%Y-%m-%d")
+					if due_time:
+						parsed_time = datetime.strptime(due_time, "%I:%M %p").time()
+						# a time makes the deadline a timed one, in the user's zone
+						new_due = tz.localize(datetime.combine(parsed_date, parsed_time))
+					else:
+						bare_date = parsed_date.date()
+						# a bare date is a day-level deadline, written VALUE=DATE
+						# when nothing in the series carries a time. A series with
+						# any timed value stays timed — stripping times off moved
+						# occurrences would lose their information — and the
+						# deadline then lands at local midnight
+						series_timed = any(
+							isinstance(member.decoded(prop), datetime)
+							for member in components
+							for prop in ('due', 'dtstart', 'recurrence-id')
+							if prop in member
+						)
+						new_due = (
+							tz.localize(datetime.combine(bare_date, datetime.min.time()))
+							if series_timed else bare_date
+						)
+
+					if due_delta is None and master is not None and 'due' in master:
+						# wall-clock delta in the series timezone: subtracting the
+						# aware values would measure absolute time and steal or add
+						# an hour across a daylight-saving transition. Immutable once
+						# computed: stamping the master must not move the reference
+						due_delta = _local_naive(new_due, tz) - _local_naive(master.decoded('due'), tz)
+
+				for component in components:
+					# Update fields if provided
+					if title:
+						_set_property(component, 'summary', title)
+					if description:
+						_set_property(component, 'description', description)
+					if priority is not None:
+						_set_property(component, 'priority', priority)
+					if due_date:
+						is_exception = component.get('recurrence-id') is not None
+						if is_exception and due_delta is not None and 'due' in component:
+							if master is not None and 'dtstart' not in master:
+								# occurrences of a DUE-anchored series move with the master,
+								# so the recurrence id must follow onto a position the rule
+								# still generates: shift when the shifted id matches one, keep
+								# the original when it does, and keep it too when neither
+								# matches — the occurrence left the series either way and the
+								# original id loses less information. The membership test
+								# runs in naive wall-clock time, so a daylight-saving
+								# transition cannot shift a position off its occurrence
+								rid = component.decoded('recurrence-id')
+								positions = []
+								rid_n = _local_naive(rid, tz)
+								if rrule_str is not None:
+									shifted_n = rid_n + due_delta
+									margin = abs(due_delta) + timedelta(days=1)
+									positions = _series_positions(
+										rrule_str, _local_naive(new_due, tz),
+										rid_n - margin, rid_n + margin, tz,
+									)
+								if any(p == shifted_n for p in positions):
+									_rewrite_temporal(component, 'due', _wall_shift(component.decoded('due'), due_delta, tz))
+									_rewrite_temporal(component, 'recurrence-id', _wall_shift(component.decoded('recurrence-id'), due_delta, tz))
+								elif any(p == rid_n for p in positions):
+									# the occurrence did not move: keep the user's dates as they are
+									pass
 							else:
-								due_datetime = parsed_date
+								# occurrences of a DTSTART-anchored series do not move with the
+								# deadline: the recurrence id stays, the moved deadline follows
+								_rewrite_temporal(component, 'due', _wall_shift(component.decoded('due'), due_delta, tz))
+						else:
+							_set_property(component, 'due', new_due)
 
-							due_datetime = tz.localize(due_datetime)
 
-							ics_todo.due = due_datetime
+					# RFC 5545 wants the temporal properties of a series in one
+					# value type and CalDAV rejects mixed components with a 415:
+					# DTSTART follows the deadline's type inside each component,
+					# and exception values follow the series type
+					if due_date:
+						for member in components:
+							for prop in ('dtstart', 'due', 'recurrence-id'):
+								if prop not in member:
+									continue
+								aligned = _match_type(member.decoded(prop), new_due, tz)
+								if aligned != member.decoded(prop):
+									_rewrite_temporal(member, prop, aligned)
 
-						# Serialize and save
-						todo.data = str(parsed_cal)
-						todo.save()
-						return True
+						# a series going timed takes its recurrence cutoff along: a
+						# date-only UNTIL is invalid next to a zoned start, so it
+						# becomes the UTC instant of its final day's end. EXDATE and
+						# RDATE follow the same type rule: a bare date no longer
+						# matches the timed occurrences, so the skipped or added
+						# position would silently move — they convert to the time of
+						# day the occurrences carry: the converted start's, or the
+						# deadline's where the series regenerates from DUE alone
+						if isinstance(new_due, datetime) and master is not None:
+							if 'rrule' in master:
+								recur = master['rrule']
+								until = recur.get('UNTIL')
+								cutoff = until[0] if isinstance(until, list) else until
+								if cutoff is not None and not isinstance(cutoff, datetime):
+									recur['UNTIL'] = [_recurrence_until(cutoff, True, tz)] if isinstance(until, list) else _recurrence_until(cutoff, True, tz)
+							for kind in ('exdate', 'rdate'):
+								if kind not in master:
+									continue
+								entries = master[kind]
+								if not isinstance(entries, list):
+									entries = [entries]
+								values = [d.dt for entry in entries for d in entry.dts]
+								# only plain dates convert: datetimes already match the
+								# series type, and anything else — a period-valued RDATE
+								# is a tuple — has no date form to reinterpret
+								if any(isinstance(v, date) and not isinstance(v, datetime) for v in values):
+									# the nominal wall clock, not a re-normalized one: on a date whose
+									# midnight a daylight-saving jump skips, localizing reads midnight
+									# as written while a round trip through the timezone lands on the
+									# first valid clock time — and the exclusion would miss the
+									# occurrences the series data still describes at midnight
+									if 'dtstart' in master and isinstance(master.decoded('dtstart'), datetime):
+										anchor_time = master.decoded('dtstart').time()
+									else:
+										anchor_time = new_due.time()
+									converted = [
+										tz.localize(datetime.combine(v, anchor_time)) if isinstance(v, date) and not isinstance(v, datetime) else v
+										for v in values
+									]
+									del master[kind]
+									master.add(kind, converted)
+
+				# Serialize and save: the data holds the full series, writing a
+				# single recurrence would make the client library fetch and merge
+				# instead of storing the resource as-is
+				todo.data = parsed_cal.to_ical().decode()
+				todo.save(only_this_recurrence=False)
+				return True
 			except:
 				continue
 
