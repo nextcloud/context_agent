@@ -3,7 +3,7 @@
 import json
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 import pytz
 from langchain_core.tools import tool
@@ -583,6 +583,38 @@ async def get_tools(nc: AsyncNextcloudApp):
 			result['next_before_id'] = next_before_id
 		return json.dumps(result)
 
+	# --- Read marker ---
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@reversibility(Reversibility.REVERSIBLE)
+	@item_count(1)
+	@confirmation_display(labels=conversation_label)
+	async def mark_conversation_read_or_unread(conversation_name: str, mark_as: Literal['read', 'unread']):
+		"""
+		Mark a conversation in the Nextcloud Talk app as read or unread for the current user. Only use it when the user
+		asks for it, not after reading messages for them: other participants can see that the messages were read.
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
+		:param mark_as: 'read' to mark all messages as read, 'unread' to mark the last message as unread, as a reminder to come back to it
+		:return: the conversation and its number of unread messages, with a note if nothing was changed
+		"""
+		conversation = await _get_conversation(conversation_name)
+		result = {'conversation': conversation.display_name}
+		if mark_as == 'unread' and conversation.unread_messages_count:
+			# Talk would mark all but the last message as read
+			return json.dumps({
+				**result,
+				'unread_messages': conversation.unread_messages_count,
+				'note': 'The conversation already has unread messages, so nothing was changed.',
+			})
+		room = await nc.ocs(
+			'POST' if mark_as == 'read' else 'DELETE', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/read',
+		)
+		result['unread_messages'] = room['unreadMessages']
+		if mark_as == 'unread' and not room['unreadMessages']:
+			result['note'] = 'The conversation has no message that could be marked as unread.'
+		return json.dumps(result)
+
 	# --- Reactions ---
 
 	@tool
@@ -813,6 +845,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		list_messages_in_conversation,
 		list_threads,
 		get_thread,
+		mark_conversation_read_or_unread,
 		add_reaction,
 		remove_reaction,
 		list_reactions,
