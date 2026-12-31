@@ -3,12 +3,19 @@
 import json
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp, NextcloudException
-from nc_py_api.talk import Conversation, ConversationType, TalkMessage
+from nc_py_api.talk import (
+	AttendeePermissions,
+	Conversation,
+	ConversationType,
+	ParticipantType,
+	TalkMessage,
+	WebinarLobbyStates,
+)
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
@@ -280,6 +287,18 @@ def find_conversation(conversations: list[Conversation], name: str) -> Conversat
 		if conversation.token == name or conversation.display_name.translate(_INVISIBLE_IN_NAMES) == wanted:
 			return conversation
 	raise ValueError(f'No conversation named "{name}". Call list_talk_conversations and pass the exact name or the token.')
+
+
+MODERATORS = (ParticipantType.OWNER, ParticipantType.MODERATOR, ParticipantType.GUEST_MODERATOR)
+
+
+def waits_in_lobby(conversation: Conversation) -> bool:
+	"""Whether the lobby keeps the user out of the conversation; Talk then reports no messages and none unread."""
+	return (
+		conversation.lobby_state == WebinarLobbyStates.NON_MODERATORS
+		and conversation.participant_type not in MODERATORS
+		and not conversation.permissions & AttendeePermissions.IGNORE
+	)
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -583,6 +602,47 @@ async def get_tools(nc: AsyncNextcloudApp):
 			result['next_before_id'] = next_before_id
 		return json.dumps(result)
 
+	# --- Read marker ---
+
+	async def mark_reversibility(mark_as=None):
+		"""Marking as unread again brings back only the last message, and no notifications about mentions."""
+		return Reversibility.REVERSIBLE if mark_as == 'unread' else Reversibility.IRREVERSIBLE
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@reversibility(mark_reversibility)
+	@item_count(1)
+	@confirmation_display(labels=conversation_label)
+	async def mark_conversation_read_or_unread(conversation_name: str, mark_as: Literal['read', 'unread']):
+		"""
+		Mark a conversation in the Nextcloud Talk app as read or unread for the current user. Only use it when the user
+		asks for it, not after reading messages for them: other participants can see that the messages were read.
+		:param conversation_name: The name or token of the conversation (obtainable via list_talk_conversations)
+		:param mark_as: 'read' to mark all messages as read, 'unread' to mark the last message as unread, as a reminder to come back to it
+		:return: the conversation and its number of unread messages, with a note if nothing was changed
+		"""
+		conversation = await _get_conversation(conversation_name)
+		if waits_in_lobby(conversation):
+			raise ValueError(
+				'The user is waiting in the lobby of this conversation and cannot see its messages, so nothing was'
+				' changed. It can be marked once a moderator has opened the conversation.'
+			)
+		result = {'conversation': conversation.display_name}
+		if mark_as == 'unread' and conversation.unread_messages_count:
+			# Talk would mark all but the last message as read
+			return json.dumps({
+				**result,
+				'unread_messages': conversation.unread_messages_count,
+				'note': 'The conversation already has unread messages, so nothing was changed.',
+			})
+		room = await nc.ocs(
+			'POST' if mark_as == 'read' else 'DELETE', f'/ocs/v2.php/apps/spreed/api/v1/chat/{conversation.token}/read',
+		)
+		result['unread_messages'] = room['unreadMessages']
+		if mark_as == 'unread' and not room['unreadMessages']:
+			result['note'] = 'The conversation has no message that could be marked as unread.'
+		return json.dumps(result)
+
 	# --- Reactions ---
 
 	@tool
@@ -813,6 +873,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		list_messages_in_conversation,
 		list_threads,
 		get_thread,
+		mark_conversation_read_or_unread,
 		add_reaction,
 		remove_reaction,
 		list_reactions,
