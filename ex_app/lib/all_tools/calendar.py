@@ -40,6 +40,7 @@ from ex_app.lib.all_tools.lib.calendar_search import (
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.tz import get_timezone, profile_timezone, user_timezone, user_timezone_async, weekday_date
 from ex_app.lib.all_tools.lib.freebusy_finder import find_available_slots, freebusy_range
+from ex_app.lib.all_tools.lib.out_of_office import out_of_office
 from ex_app.lib.all_tools.lib.session import nc_dav_request
 from ex_app.lib.nc_clients import sync_client
 
@@ -528,6 +529,20 @@ END:VCALENDAR
 		available_slots = await asyncio.to_thread(find_free_time_slot_in_calendar_sync, participants, slot_duration, start_time, end_time, timezone)
 		return available_slots
 
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def get_out_of_office(user_id: Optional[str] = None):
+		"""
+		Check whether a user of this Nextcloud is out of office, on vacation or absent, now or in the future, and who
+		replaces them. It only knows the absence set in the user's settings, not events in their calendar.
+		:param user_id: the user id, not the display name (obtainable via find_person_in_users). Leave it out for the current user.
+		:return: state: 'absent_now', 'upcoming', 'past' (the absence is over), 'none' (no absence is set) or 'unknown'
+			(see note for why). With an absence also first_day and last_day, both included, the user's status and
+			message, and the replacement if there is one. Only one absence can be set per user.
+		"""
+		return await out_of_office(nc, user_id, datetime.now(timezone.utc))
+
 	def add_task_sync(calendar_name: str, title: str, description: str, due_date: Optional[str] = None,
 					   due_time: Optional[str] = None, timezone: Optional[str] = None):
 		description_with_ai_note = f"{description}\n\n---\n\nThis task was scheduled by Nextcloud AI Assistant."
@@ -789,6 +804,7 @@ END:VCALENDAR
 		list_pending_invitations,
 		schedule_event,
 		find_free_time_slot_in_calendar,
+		get_out_of_office,
 		add_task,
 		list_tasks,
 		complete_task,
