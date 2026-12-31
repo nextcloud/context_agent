@@ -18,6 +18,19 @@ Read [the documentation](https://docs.nextcloud.com/server/latest/admin_manual/a
 
 ![1](https://github.com/nextcloud/context_agent/blob/main/img/screenshot.png?raw=true)
 
+## Optional skill discovery
+
+Set `CONTEXT_AGENT_SKILL_BUDGET=1024` in the Context Agent process to limit the skill section
+of the system prompt to about 1,024 tokens (four characters per token). Unset it or use zero
+to keep the full catalogue. This requires the Skills module.
+
+When the list exceeds the limit or the remaining space, the agent ranks names and descriptions
+locally against the latest user message using words and word pairs. If no words match,
+the prompt includes all names when they fit and identifies the list as complete by name.
+The agent is prompted to load matching skills directly with `load_skill`. It can still use
+`search_skills` for missing information or to browse the catalogue. The model chooses which
+tools to call, so follow-up calls can still increase total usage.
+
 ## Ethical AI Rating
 
 ### Rating: 🟢

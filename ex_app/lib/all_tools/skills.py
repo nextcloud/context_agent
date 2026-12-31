@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import asyncio
 import logging
+import math
+import re
+import unicodedata
+from collections import Counter
 from urllib.parse import quote
 
 from langchain_core.tools import tool
@@ -79,6 +84,129 @@ async def list_skills_metadata(nc: AsyncNextcloudApp) -> list[dict[str, str]]:
 		for s in skills
 		if isinstance(s, dict) and s.get('name')
 	]
+
+
+# Ignore common request words when scoring. Explicit skill names always take priority.
+_STOP_WORDS = frozenset("""
+a an the to from of on at by are you me my need i have has be it is or and how so do
+as can we that for this in with want our should if when into no then what use about
+all which not but your will also would where there must each they their out some these like its any just up
+der die das den dem des ein eine einer einem einen eines ist sind für und oder von im
+auf mit am zu ich du mir wir bitte wie kann kannst soll als es aus bei um möchte
+""".split())
+
+
+def _terms(text: str):
+	"""Match single terms and adjacent pairs, e.g. 'release notes'."""
+	# Fold simple plurals in the index only. Name matching and loading use the original spelling.
+	words = [
+		w[:-1] if len(w) > 4 and w.endswith('s') and not w.endswith('ss') else w
+		for w in re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text).casefold())
+		if len(w) > 1 and w not in _STOP_WORDS
+	]
+	yield from words
+	yield from zip(words, words[1:])
+
+
+def rank_skills(skills: list[dict[str, str]], query: str) -> list[dict[str, str]]:
+	"""Rank the caller's metadata with BM25, breaking ties by skill name."""
+	query = query.strip().casefold()
+	names = {query, *re.findall(r'`([^`\n]+)`', query), *re.findall(r'(?<!\w)\$([\w.-]+)', query)}
+	terms = set(_terms(query))
+	frequency = Counter()
+	matches = []
+	total = 0
+	for skill in skills:
+		doc = Counter(_terms(skill['name'] + ' ' + skill['description']))
+		length = doc.total()
+		total += length
+		# Only retain terms that can contribute to this query's score.
+		hits = {term: doc[term] for term in terms.intersection(doc)}
+		frequency.update(hits.keys())
+		if hits or skill['name'].casefold() in names:
+			matches.append((skill, length, hits))
+
+	average = total / len(skills) if total else 1
+	idf = {term: math.log((len(skills) + 1) / (count + 0.5)) for term, count in frequency.items()}
+
+	def key(match):
+		skill, length, hits = match
+		norm = 1.2 * (0.25 + 0.75 * length / average)
+		score = math.fsum(idf[t] * count / (count + norm) for t, count in hits.items())
+		name = skill['name']
+		return name.casefold() not in names, -score, name.casefold(), name
+
+	return [skill for skill, _, _ in sorted(matches, key=key)]
+
+
+def select_skill_lines(skills: list[dict[str, str]], query: str, space: int) -> str:
+	hint = (
+		"For each part of the request, call load_skill directly for a matching name shown below. "
+		"Do not search again to confirm a listed match. If a part is still uncovered, "
+		"call search_skills for that part. You can search again with different keywords.\n"
+	)
+	directory = (
+		"Skill search results for this request (all names, some descriptions). "
+		"Call load_skill directly for every matching name below. "
+		"Search only for missing information or if explicitly asked.\n"
+	)
+	if space < min(len(hint), len(directory)):
+		return ''
+	ranked = rank_skills(skills, query)
+	if skills and not ranked:
+		# Only label the directory as complete when every name fits.
+		remaining = space - len(directory) - sum(len(s['name']) + 3 for s in skills)
+		if remaining < 0:
+			return hint if len(hint) <= space else ''
+		lines = [directory]
+		for skill in sorted(skills, key=lambda s: len(s['description'])):
+			line = f"- {skill['name']}"
+			extra = ': ' + skill['description']
+			if len(extra) <= remaining:
+				line += extra
+				remaining -= len(extra)
+			lines.append(line + '\n')
+		return ''.join(lines)
+
+	if space < len(hint):
+		return ''
+	lines = [hint]
+	space -= len(hint)
+	for skill in ranked:
+		if space < 4:
+			break
+		line = f"- {skill['name']}: {skill['description']}\n"
+		if len(line) > space:
+			line = f"- {skill['name']}\n"
+			if len(line) > space:
+				continue
+		lines.append(line)
+		space -= len(line)
+	return ''.join(lines)
+
+
+def get_skill_search(nc: AsyncNextcloudApp):
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@read_only
+	async def search_skills(query: str = '', offset: int = 0):
+		"""Fallback when no listed skill matches. For listed skills use load_skill directly. Empty query browses all skills. Use next_offset to continue."""
+		if offset < 0:
+			return {'error': 'Offset cannot be negative'}
+		rows = await list_skills_metadata(nc)
+		if query.strip():
+			rows = await asyncio.to_thread(rank_skills, rows, query)
+			if not rows and offset == 0:
+				return {
+					'skills': [], 'next_offset': None,
+					'hint': 'Try a synonym or a broader term, or browse with an empty query.',
+				}
+		else:
+			rows = sorted(rows, key=lambda s: (s['name'].casefold(), s['name']))
+		end = offset + 10
+		return {'skills': rows[offset:end], 'next_offset': end if end < len(rows) else None}
+
+	return search_skills
 
 
 async def get_tools(nc: AsyncNextcloudApp):

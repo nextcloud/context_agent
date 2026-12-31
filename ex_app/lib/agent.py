@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2024 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from time import monotonic
@@ -17,7 +19,7 @@ from nc_py_api.ex_app import LogLvl, persistent_storage
 from ex_app.lib.all_tools.context_chat import get_context_chat_providers
 from ex_app.lib.all_tools.lib.tz import user_timezone_async, weekday_date
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
-from ex_app.lib.all_tools.skills import list_skills_metadata
+from ex_app.lib.all_tools.skills import get_skill_search, list_skills_metadata, select_skill_lines
 from ex_app.lib.context_window import CHARS_PER_TOKEN, MIN_CONTEXT_BUDGET, conversation_budget, render_transcripts, select_context, truncate_text
 from ex_app.lib.graph import CONFIRM_TOOLS_NODE, AgentState, answer_denied_calls, get_graph, model_for_turn
 from ex_app.lib.jsonplus import JsonPlusSerializer
@@ -187,6 +189,18 @@ async def react(
 				return True
 		return False
 
+	try:
+		skill_cap = int(os.getenv("CONTEXT_AGENT_SKILL_BUDGET", "0")) * CHARS_PER_TOKEN
+	except ValueError:
+		skill_cap = 0
+	if skill_cap > 0 and tool_enabled("load_skill"):
+		# Register the tool in this task's graph only. Offer it to the model on overflow.
+		tools = [*tools, get_skill_search(nc)]
+
+	# A tool call may return to the model several times in the same task.
+	search_model = None
+	search_size = 0
+
 	async def summarize(previous_summary: str, messages: list[BaseMessage]) -> str:
 		"""Fold the turns that no longer fit into the context window into the summary"""
 		summary = previous_summary
@@ -214,6 +228,7 @@ async def react(
 			state: AgentState,
 			config: RunnableConfig,
 	):
+		nonlocal search_model, search_size
 		# with the weekday: the model reads "next Thursday" off this date
 		if user_tz is not None:
 			current_date = weekday_date(datetime.now(user_tz))
@@ -268,13 +283,24 @@ At the end of each message to the user, if you have carried out a task or answer
 		if tool_enabled("load_memory"):
 			system_prompt_text += "In addition to the above memories, there are also long-term memories stored on-demand from other conversations. List and load those memories if they are not present here and the user or the conversation points to something that should be remembered.\n"
 
+		summary = state.get("summary") or ""
+		summary_size = len(SUMMARY_MESSAGE_PREFIX) + len(summary) if summary else 0
+		suffix = format_output_mode(task['input'].get('output_mode'))
+		instructions = format_user_instructions(task['input'].get('user_instructions'))
+
+		def with_date(text):
+			return text.replace("{CURRENT_DATE}", current_date).replace("{DATE_SUFFIX}", date_suffix)
+
+		system_prompt_text = with_date(system_prompt_text)
+		turn_model, turn_size = bound_model, tools_size
+		skill_prompt = ""
 		if tool_enabled("load_skill"):
 			skills_metadata = await list_skills_metadata(nc)
 			if skills_metadata:
 				skill_lines = "\n".join(
 					f"- {s['name']}: {s['description']}" for s in skills_metadata
 				)
-				system_prompt_text += (
+				skill_prompt = with_date(
 					"You have access to the following skills. Each skill is a reusable, self-contained"
 					" procedure or guide stored by the user. If a skill is relevant to the user's request,"
 					" call the `load_skill` tool with its name to retrieve the full instructions before"
@@ -282,24 +308,27 @@ At the end of each message to the user, if you have carried out a task or answer
 					"Available skills:\n" + skill_lines + "\n\n"
 				)
 			if tool_enabled("store_skill"):
-				system_prompt_text += (
+				suffix = (
 					"Only create a new skill with `store_skill` when the user explicitly asks you to,"
 					" or when they describe a clearly reusable procedure that should be remembered.\n"
+				) + suffix
+
+			space = (context_budget - MIN_CONTEXT_BUDGET) * CHARS_PER_TOKEN
+			space -= len(system_prompt_text) + len(suffix) + len(instructions) + summary_size
+			if skill_cap > 0 and skills_metadata and len(skill_prompt) > min(skill_cap, space - tools_size):
+				if search_model is None:
+					search_model = ChatWithNextcloud(nc=nc, multimodal=multimodal).bind_tools(tools)
+					search_size = len(json.dumps(cast(ChatWithNextcloud, search_model).tools))
+				turn_model, turn_size = search_model, search_size
+				# A tool result or confirmation may follow the latest user message.
+				query = next((extract_text_content(m.content) for m in reversed(state["messages"])
+							  if isinstance(m, HumanMessage)), "")
+				skill_prompt = await asyncio.to_thread(
+					select_skill_lines, skills_metadata, query, min(skill_cap, space - turn_size)
 				)
 
-		system_prompt_text += format_output_mode(task['input'].get('output_mode'))
-
-		# this is similar to customizing the create_react_agent with state_modifier, but is a lot more flexible
-		system_prompt = SystemMessage(
-			system_prompt_text.replace("{CURRENT_DATE}", current_date).replace("{DATE_SUFFIX}", date_suffix)
-			+ format_user_instructions(task['input'].get('user_instructions'))
-		)
-
-		summary = state.get("summary") or ""
-		# What is sent along with the conversation comes off the budget
-		reserved = len(system_prompt.content) + tools_size
-		summary_size = len(SUMMARY_MESSAGE_PREFIX) + len(summary) if summary else 0
-		reserved += summary_size
+		system_prompt = SystemMessage(system_prompt_text + skill_prompt + suffix + instructions)
+		reserved = len(system_prompt.content) + turn_size + summary_size
 		if context_budget * CHARS_PER_TOKEN - reserved < MIN_CONTEXT_BUDGET * CHARS_PER_TOKEN:
 			await log(
 				nc, LogLvl.WARNING,
@@ -327,7 +356,7 @@ At the end of each message to the user, if you have carried out a task or answer
 			# the conversation and not as a part of the instructions. It is not kept in the state.
 			model_messages = [HumanMessage(content=SUMMARY_MESSAGE_PREFIX + summary)] + model_messages
 
-		model, model_update = model_for_turn(state, bound_model, lambda: ChatWithNextcloud(nc=nc, multimodal=multimodal))
+		model, model_update = model_for_turn(state, turn_model, lambda: ChatWithNextcloud(nc=nc, multimodal=multimodal))
 		update.update(model_update)
 		response = await model.ainvoke([system_prompt] + model_messages, config)
 		# We return a list, because this will get added to the existing list
