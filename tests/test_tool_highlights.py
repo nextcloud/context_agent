@@ -23,6 +23,7 @@ HIGHLIGHTS = {
 	'create_stack': ['title'],
 	'rename_stack': ['title'],
 	'add_card_comment': ['message'],
+	'update_card_comment': ['message'],
 	'send_message_to_conversation': ['message'],
 	'reply_to_message': ['message'],
 	'add_reaction': ['reaction'],
@@ -35,6 +36,7 @@ HIGHLIGHTS = {
 	'create_work_package': ['title', 'description'],
 	'schedule_event': ['title', 'start_date', 'start_time', 'recurrence_rule', 'attendees'],
 	'update_circle': ['name'],
+	'update_task': ['title', 'description', 'due_date', 'due_time'],
 }
 
 

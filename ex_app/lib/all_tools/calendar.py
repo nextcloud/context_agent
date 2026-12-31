@@ -638,6 +638,23 @@ END:VCALENDAR
 
 		return tasks
 
+	def task_label_sync(calendar_name: str, task_uid: str):
+		calendar = {cal.name: cal for cal in ncSync.cal.principal().calendars()}[calendar_name]
+		# with the completed ones, as in the tools that act on them
+		for todo in calendar.get_todos(include_completed=True):
+			try:
+				tasks = Calendar(todo.data).todos
+			except Exception:  # noqa: BLE001 - one task that cannot be read must not hide the others
+				continue
+			for task in tasks:
+				if task.uid == task_uid:
+					return {'task': task.name}
+		raise ValueError(f'No task with the uid {task_uid!r} in the calendar {calendar_name!r}')
+
+	async def task_label(calendar_name, task_uid):
+		"""Name the task by its current title, which an update may be about to replace."""
+		return await asyncio.to_thread(task_label_sync, calendar_name, task_uid)
+
 	def complete_task_sync(calendar_name: str, task_uid: str):
 		principal = ncSync.cal.principal()
 		calendars = principal.calendars()
@@ -673,6 +690,7 @@ END:VCALENDAR
 	@impulse(calendar_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=task_label)
 	async def complete_task(calendar_name: str, task_uid: str):
 		"""
 		Mark a task as completed
@@ -732,6 +750,7 @@ END:VCALENDAR
 	# Whatever it overwrites is not kept anywhere.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=task_label, highlight=('title', 'description', 'due_date', 'due_time'))
 	async def update_task(calendar_name: str, task_uid: str, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, due_time: Optional[str] = None, priority: Optional[int] = None, timezone: Optional[str] = None):
 		"""
 		Update an existing task
@@ -775,6 +794,7 @@ END:VCALENDAR
 	# Deleted calendar objects go to the calendar trash bin first.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
+	@confirmation_display(labels=task_label)
 	async def delete_task(calendar_name: str, task_uid: str):
 		"""
 		Delete a task

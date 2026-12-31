@@ -31,8 +31,8 @@ from ex_app.lib.all_tools.lib.users import display_name
 # Resolving a card to its board costs one request per board the user can see, so
 # the map is kept per user and out here, rather than in the get_tools closure that
 # timed_memoize drops every minute along with the tools themselves. Only the radius
-# each board works out to is kept, never the board itself: the boards are large,
-# and the radius is all anybody asks for.
+# each board works out to and the ids a card is found under are kept, never the
+# board itself: the boards are large, and that is all anybody asks for.
 CARD_BOARD_TTL = 60
 # A miss is worth one crawl -- a card the agent just created is not in the map
 # yet. Right after a crawl it is not: an id that is simply not there would
@@ -147,21 +147,24 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return max(ImpulseRadius.INDIVIDUALS, await board_radius(board_id))
 
 	async def crawl_card_radii(cache):
-		"""Map every card the user can reach to the radius of the board it lives on.
+		"""Map every card the user can reach to the radius of the board it lives on, and to that board and its stack.
 
 		One request for the board list, then one per board -- the stacks of a board
 		carry its cards, so the cards themselves cost nothing extra. Each board is
-		reduced to its radius as it goes past, so what stays behind is one small
-		integer per card rather than the board it came from.
+		reduced to its radius as it goes past, so what stays behind is a few small
+		integers per card rather than the board it came from.
 		"""
 		try:
 			radii = {}
+			places = {}
 			for board in await list_live_boards():
 				radius = await board_acl_radius(board)
 				for stack in await deck_request('GET', f"/boards/{board['id']}/stacks"):
 					for card in stack.get('cards') or []:
 						radii[card['id']] = radius
+						places[card['id']] = (board['id'], stack['id'])
 			cache['cards'] = radii
+			cache['places'] = places
 			cache['fetched_at'] = time.monotonic()
 		finally:
 			# Cleared even when the crawl failed, so the next call tries again rather
@@ -186,19 +189,23 @@ async def get_tools(nc: AsyncNextcloudApp):
 			cache['crawl'] = crawl
 		await asyncio.shield(crawl)
 
-	async def card_radius(card_id):
-		"""A comment on a card reaches whoever the card's board reaches."""
-		card_id = int(card_id)
+	async def card_map(card_id):
+		"""What is known about the cards of the user, looked up again if it is old or lacks this one."""
 		now = time.monotonic()
 		_forget_stale_card_radii(now)
 		# A map that has just been swept, or was never there, reads as infinitely old
 		# and so gets fetched rather than being trusted while it is still empty.
-		cache = _card_radii.setdefault(await nc.user, {'cards': {}, 'fetched_at': float('-inf'), 'crawl': None})
+		cache = _card_radii.setdefault(await nc.user, {'cards': {}, 'places': {}, 'fetched_at': float('-inf'), 'crawl': None})
 		age = now - cache['fetched_at']
 		# At most one crawl per call, whether the map went stale or the card is new.
 		if age > CARD_BOARD_TTL or (card_id not in cache['cards'] and age > CARD_BOARD_MISS_INTERVAL):
 			await refresh_card_radii(cache)
-		radius = cache['cards'].get(card_id)
+		return cache
+
+	async def card_radius(card_id):
+		"""A comment on a card reaches whoever the card's board reaches."""
+		card_id = int(card_id)
+		radius = (await card_map(card_id))['cards'].get(card_id)
 		if radius is None:
 			raise ValueError(f'No board holds a card with id {card_id!r}')
 		return radius
@@ -309,6 +316,48 @@ async def get_tools(nc: AsyncNextcloudApp):
 	async def card_label(board_id, stack_id, card_id):
 		"""Name the card by what Deck holds under these ids, not by what the model says it is."""
 		return name_card(*await find_card(board_id, stack_id, card_id))
+
+	async def card_place_label(card_id):
+		"""Name a card that is given without its board and stack, as the comment tools do."""
+		card_id = int(card_id)
+		cache = await card_map(card_id)
+		place = cache['places'].get(card_id)
+		if place is None:
+			raise ValueError(f'No board holds a card with id {card_id!r}')
+		# The map only knows where the card is; its name is looked up, and so is whether it is still there.
+		try:
+			return await card_label(*place, card_id)
+		except ValueError:
+			# The card may have been moved since the map was filled in, so look once more.
+			await refresh_card_radii(cache)
+			new_place = cache['places'].get(card_id)
+			if new_place in (None, place):
+				raise
+			return await card_label(*new_place, card_id)
+
+	async def find_comment(card_id, comment_id):
+		"""Deck has no endpoint for a single comment, so look it up among those of the card."""
+		path = f'/ocs/v2.php/apps/deck/api/v1.0/cards/{int(card_id)}/comments'
+		for page_number in range(MAX_COMMENT_PAGES):
+			page = await nc.ocs('GET', path, params={'limit': COMMENTS_PAGE_SIZE, 'offset': page_number * COMMENTS_PAGE_SIZE})
+			for comment in page:
+				if int(comment['id']) == int(comment_id):
+					return comment
+			if len(page) < COMMENTS_PAGE_SIZE:
+				break
+		raise ValueError(f'Card {card_id} has no comment {comment_id}')
+
+	async def comment_label(card_id, comment_id):
+		"""Name the comment by its current text, which an update is about to replace."""
+		comment, card = await asyncio.gather(find_comment(card_id, comment_id), card_place_label(card_id))
+		return {'comment': comment.get('message'), **card}
+
+	async def new_comment_label(card_id, parent_id=None):
+		"""Name the card, and for a reply the comment it answers and who wrote it."""
+		if parent_id is None:
+			return await card_place_label(card_id)
+		parent, card = await asyncio.gather(find_comment(card_id, parent_id), card_place_label(card_id))
+		return {'comment': parent.get('message'), 'author': parent.get('actorDisplayName'), **card}
 
 	async def card_move_label(board_id, stack_id, card_id, target_stack_id):
 		"""Name the card and the stack it goes to: the target is an id as well."""
@@ -885,7 +934,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever sees the board may have read it.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
-	@confirmation_display(highlight=('message',))
+	@confirmation_display(labels=new_comment_label, highlight=('message',))
 	async def add_card_comment(card_id: int, message: str, parent_id: Optional[int] = None):
 		"""
 		Add a comment to a Deck card
@@ -905,6 +954,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(card_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=comment_label, highlight=('message',))
 	async def update_card_comment(card_id: int, comment_id: int, message: str):
 		"""
 		Update an existing comment on a Deck card. Only the comment author can update their own comments.
@@ -924,6 +974,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=comment_label)
 	async def delete_card_comment(card_id: int, comment_id: int):
 		"""
 		Delete a comment from a Deck card. Only the comment author can delete their own comments.

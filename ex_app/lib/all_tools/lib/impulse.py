@@ -168,7 +168,7 @@ _HIGHLIGHT_ATTR = 'impulse_confirmation_highlight'
 # translated name for each (labelNames in src/components/ChattyLLM/AgencyAction.vue),
 # so a name added here wants one there too; until then it shows untranslated.
 LABEL_FIELDS = frozenset({
-	'board', 'stack', 'card', 'target_stack', 'card_label', 'user',
+	'board', 'stack', 'card', 'target_stack', 'card_label', 'user', 'comment', 'task',
 	'table', 'column', 'row',
 	'collective', 'page', 'parent_page', 'target_page',
 	'form', 'bookmark', 'folder', 'target_folders', 'recipe',
