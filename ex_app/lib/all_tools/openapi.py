@@ -43,7 +43,7 @@ REQUEST_TIMEOUT = 30
 CURATED_APPS = {
 	'assignments': {'assistant'},
 	'bookmarks': {'bookmarks'},
-	# Not dav: the curated calendar tools speak CalDAV, its OCS API (out-of-office, federated calendar invitations) is left to generated tools
+	# Not dav: the curated calendar tools speak CalDAV, its OCS API (setting an out-of-office, federated calendar invitations) is left to generated tools
 	'calendar': {'calendar'},
 	'circles': {'circles'},
 	'collectives': {'collectives'},

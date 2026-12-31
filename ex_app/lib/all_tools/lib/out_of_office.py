@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""A user's out-of-office period, as set in their Nextcloud settings."""
+from datetime import date, datetime, time, timedelta, timezone
+from urllib.parse import quote
+
+from nc_py_api import AsyncNextcloudApp, NextcloudException
+
+from ex_app.lib.all_tools.lib.tz import weekday_date
+
+
+async def _get(nc: AsyncNextcloudApp, user_id: str, suffix: str = '') -> dict | None:
+	try:
+		return await nc.ocs('GET', f"/ocs/v2.php/apps/dav/api/v1/outOfOffice/{quote(user_id, safe='')}{suffix}")
+	except NextcloudException as e:
+		if e.status_code != 404:
+			raise
+		return None
+
+
+async def _account_id(nc: AsyncNextcloudApp, user_id: str) -> str | None:
+	"""The id of the account in its exact spelling, or None if the current user cannot look it up."""
+	try:
+		found = await nc.ocs('GET', '/ocs/v2.php/core/autocomplete/get', params={
+			'search': user_id, 'shareTypes[]': 0, 'limit': 25,
+		})
+	except NextcloudException:
+		return None
+	ids = [str(entry.get('id')) for entry in found or []]
+	if user_id in ids:
+		return user_id
+	return next((i for i in ids if i.casefold() == user_id.casefold()), None)
+
+
+def _not_now(first: date, last: date, now: datetime) -> str:
+	"""Whether a period the server says is not in effect is over or yet to come.
+
+	It starts and ends at midnight in the absent user's timezone, which is not known here. The middle of
+	the period is at least 12 hours from both, so comparing with it is right close to midnight too.
+	"""
+	start = datetime.combine(first, time(), timezone.utc)
+	end = datetime.combine(last + timedelta(days=1), time(), timezone.utc)
+	return 'upcoming' if now < start + (end - start) / 2 else 'past'
+
+
+async def out_of_office(nc: AsyncNextcloudApp, user_id: str | None, now: datetime) -> dict:
+	own_id = await nc.user
+	user_id = (user_id or '').strip() or own_id
+	if not (await nc.capabilities).get('dav', {}).get('absence-supported'):
+		return {
+			'user_id': user_id,
+			'state': 'unknown',
+			'note': 'Absences are turned off on this Nextcloud, so whether the user is absent cannot be looked up.',
+		}
+	absence = await _get(nc, user_id)
+	if absence is None and user_id != own_id:
+		# The server gives the same answer for a user without an absence, one that does not exist, and one
+		# whose id is spelled in another case
+		account_id = await _account_id(nc, user_id)
+		if account_id is None:
+			return {
+				'user_id': user_id,
+				'state': 'unknown',
+				'note': (
+					'No absence was found, but neither was a user with this id, so do not conclude that the person is'
+					' available. Look up the user id with find_person_in_users.'
+				),
+			}
+		if account_id != user_id:
+			user_id = account_id
+			absence = await _get(nc, user_id)
+	if absence is None:
+		return {'user_id': user_id, 'state': 'none'}
+
+	first, last = date.fromisoformat(absence['firstDay']), date.fromisoformat(absence['lastDay'])
+	# The server judges this in the absent user's timezone
+	in_effect = await _get(nc, user_id, '/now') is not None
+	result = {
+		'user_id': user_id,
+		'state': 'absent_now' if in_effect else _not_now(first, last, now),
+		'first_day': weekday_date(first),
+		'last_day': weekday_date(last),
+		'status': absence.get('status') or None,
+		'message': absence.get('message') or None,
+	}
+	if absence.get('replacementUserId'):
+		result['replacement'] = {
+			'user_id': absence['replacementUserId'],
+			'name': absence.get('replacementUserDisplayName') or absence['replacementUserId'],
+		}
+	return result
