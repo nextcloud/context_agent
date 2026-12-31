@@ -5,7 +5,8 @@ import re
 import time
 import uuid
 from datetime import date, datetime, timezone, timedelta
-from typing import Optional
+from typing import Literal, Optional
+from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 from dateutil.rrule import rrulestr
@@ -24,7 +25,10 @@ from ex_app.lib.all_tools.calendar_advanced_search import (
 	_calendar_report,
 	_calendars_of_principal,
 	_current_user_principal,
+	_dav_headers,
 	_failure_entry,
+	_require_success,
+	_same_origin_dav_path,
 )
 from ex_app.lib.all_tools.lib.audience import principal_radius
 from ex_app.lib.all_tools.lib.calendar_invitations import normalized_address, parse_user_addresses, pending_invitations
@@ -33,9 +37,11 @@ from ex_app.lib.all_tools.lib.calendar_search import (
 	MAX_RESULT_LIMIT,
 	CalendarCollection,
 	SearchBounds,
+	calendar_home_propfind_body,
 	calendar_query_body,
 	event_sort_key,
 	parse_calendar_data,
+	parse_calendar_home,
 )
 from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, confirmation_display, destructive, impulse, item_count, read_only, reversibility
 from ex_app.lib.all_tools.lib.tz import get_timezone, profile_timezone, user_timezone, user_timezone_async, weekday_date
@@ -222,6 +228,84 @@ async def _pending_invitations(nc: AsyncNextcloudApp, now: datetime) -> dict:
 	return result
 
 
+# What a new calendar can hold, as the CalDAV components it is created with
+CALENDAR_COMPONENTS = {
+	'events': ('VEVENT',),
+	'tasks': ('VTODO',),
+	'events_and_tasks': ('VEVENT', 'VTODO'),
+}
+# The length of the server's database column
+MAX_CALENDAR_NAME_LENGTH = 255
+CALENDAR_COLOR = re.compile(r'#[0-9a-fA-F]{6}')
+# Characters XML cannot carry, not even escaped
+NOT_IN_XML = re.compile('[\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]')
+
+
+def _calendar_names(xml_text: str) -> list[str]:
+	"""The names of all calendars and task lists in a calendar home; those in the trash bin are not calendars."""
+	return [
+		(entry.findtext('.//{DAV:}displayname') or '').strip()
+		for entry in ET.fromstring(xml_text).findall('{DAV:}response')
+		if entry.find('.//{DAV:}resourcetype/{urn:ietf:params:xml:ns:caldav}calendar') is not None
+	]
+
+
+def _mkcalendar_body(name: str, components: tuple[str, ...], color: str | None) -> str:
+	return (
+		'<?xml version="1.0" encoding="UTF-8"?>'
+		'<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:" xmlns:a="http://apple.com/ns/ical/">'
+		f'<d:set><d:prop><d:displayname>{escape(name)}</d:displayname>'
+		+ (f'<a:calendar-color>{color}</a:calendar-color>' if color else '')
+		+ '<c:supported-calendar-component-set>'
+		+ ''.join(f'<c:comp name="{component}"/>' for component in components)
+		+ '</c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>'
+	)
+
+
+async def _create_calendar(nc: AsyncNextcloudApp, name: str, contains: str, color: str | None) -> dict:
+	name = ' '.join(name.split())
+	if not name:
+		raise ValueError('The calendar needs a name')
+	if len(name) > MAX_CALENDAR_NAME_LENGTH:
+		raise ValueError(f'The calendar name is too long: at most {MAX_CALENDAR_NAME_LENGTH} characters are allowed')
+	if NOT_IN_XML.search(name):
+		raise ValueError('The calendar name contains control characters')
+	if color and not CALENDAR_COLOR.fullmatch(color):
+		raise ValueError(f"color {color!r} is not a hex color like '#0082c9'")
+
+	_, principal_xml = await _current_user_principal(nc)
+	home = _same_origin_dav_path(nc, parse_calendar_home(principal_xml)).rstrip('/')
+	response = await nc_dav_request(
+		nc, 'PROPFIND', f'{home}/', headers=_dav_headers('1'), data=calendar_home_propfind_body(),
+	)
+	_require_success(response, {207}, 'calendar_collections')
+	# The server allows several calendars of the same name, but the calendar tools tell them apart by name only
+	for existing in _calendar_names(response.text):
+		if existing.casefold() == name.casefold():
+			raise ValueError(
+				f'A calendar or task list named {existing!r} already exists, nothing was created.'
+				' Use the existing one, or ask the user for another name.'
+			)
+
+	# The name is not part of the address: it may be taken by a calendar in the trash bin, or reserved
+	response = await nc_dav_request(
+		nc,
+		'MKCALENDAR',
+		f'{home}/{uuid.uuid4()}/',
+		headers={'Content-Type': 'application/xml; charset=utf-8'},
+		data=_mkcalendar_body(name, CALENDAR_COMPONENTS[contains], color).encode(),
+	)
+	if response.status_code == 429:
+		raise ValueError('Too many calendars were created recently, nothing was created. Try again in an hour.')
+	if response.status_code == 403:
+		raise ValueError(
+			'The server refused to create the calendar. Most likely the user has reached the maximum number of'
+			' calendars, which includes those in the trash bin; an administrator can raise it.'
+		)
+	_require_success(response, {201}, 'create_calendar')
+	return {'created': name, 'contains': contains}
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 	# Shared with all calendar tools of the user, and closed together with nc
 	ncSync = await sync_client(nc)
@@ -307,6 +391,22 @@ async def get_tools(nc: AsyncNextcloudApp):
 			conclude that there are no other invitations.
 		"""
 		return await _pending_invitations(nc, datetime.now(timezone.utc))
+
+	@tool
+	@impulse(ImpulseRadius.SELF)
+	@reversibility(Reversibility.REVERSIBLE)
+	@item_count(1)
+	async def create_calendar(name: str, contains: Literal['events', 'tasks', 'events_and_tasks'] = 'events', color: Optional[str] = None):
+		"""
+		Create a new, empty calendar or task list that only the user can see. Only use it when the user asks for a new
+		calendar or list, not to add an event or a task to an existing one.
+		:param name: the name of the calendar; it must not be the name of an existing calendar (see list_calendars)
+		:param contains: 'events' for a calendar, 'tasks' for a task list such as a shopping list, or 'events_and_tasks'
+			for a calendar that holds both. It cannot be changed later.
+		:param color: a hex color, e.g. '#0082c9'. Leave it out unless the user asks for a color.
+		:return: the name of the created calendar, to be used as calendar_name in the other calendar and task tools
+		"""
+		return await _create_calendar(nc, name, contains, color)
 
 	def schedule_event_sync(calendar_name: str, title: str, description: str, start_date: str, end_date: str, attendees: Optional[list[str]] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, location: Optional[str] = None, timezone: Optional[str] = None, recurrence_rule: Optional[str] = None):
 		# Parse date and times
@@ -787,6 +887,7 @@ END:VCALENDAR
 	return [
 		list_calendars,
 		list_pending_invitations,
+		create_calendar,
 		schedule_event,
 		find_free_time_slot_in_calendar,
 		add_task,
