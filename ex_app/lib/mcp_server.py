@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: 2024 LangChain, Inc.
 # SPDX-License-Identifier: MIT
+import hashlib
+import os
+import re
 import time
 import asyncio
 import inspect
@@ -62,8 +65,7 @@ class ToolListMiddleware(Middleware):
 			if LAST_MCP_TOOL_UPDATE + 60 < time.time():
 				for tool in tools.keys():
 					self.mcp.remove_tool(tool)
-				for tool in nc_tools:
-					register_tool(self.mcp, tool)
+				register_tools(self.mcp, nc_tools)
 				LAST_MCP_TOOL_UPDATE = time.time()
 		return await call_next(context)
 
@@ -78,23 +80,137 @@ def _explicit_parameters(tool) -> dict | None:
 	return None
 
 
-def register_tool(mcp, tool):
+# Disabled by default to preserve existing exposed tool names. Clients that
+# prepend a server prefix under a 64-char provider cap can opt in via env var.
+DEFAULT_MCP_MAX_TOOL_NAME_LEN = 0
+MIN_MCP_TOOL_NAME_LEN = 12
+MAX_MCP_ALIAS_SALTS = 64
+CANONICAL_NAME_META_KEY = "com.nextcloud/canonical_name"
+_MCP_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def resolve_mcp_max_tool_name_len() -> int:
+	"""Return max exposed MCP tool-name length from MCP_MAX_TOOL_NAME_LEN (0 disables)."""
+	raw = os.environ.get("MCP_MAX_TOOL_NAME_LEN", "").strip()
+	if not raw:
+		return DEFAULT_MCP_MAX_TOOL_NAME_LEN
+	try:
+		value = int(raw, 10)
+	except ValueError:
+		return DEFAULT_MCP_MAX_TOOL_NAME_LEN
+	if value <= 0:
+		return 0
+	return max(value, MIN_MCP_TOOL_NAME_LEN)
+
+
+def _is_valid_short_tool_name(name: str, cap: int) -> bool:
+	return 0 < len(name) <= cap and bool(_MCP_TOOL_NAME_RE.match(name))
+
+
+def _hashed_mcp_tool_name(name: str, cap: int, hash_len: int = 6, salt: str = "") -> str:
+	if not isinstance(name, str) or not name:
+		raise ValueError("Tool name must be a non-empty string")
+	if cap < MIN_MCP_TOOL_NAME_LEN or not (6 <= hash_len <= 8):
+		raise ValueError("Invalid MCP tool-name alias bounds")
+	cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", name).strip("_-")
+	digest = hashlib.sha256(f"{name}{salt}".encode()).hexdigest()[:hash_len]
+	budget = cap - hash_len - 1
+	prefix = cleaned[:budget].rstrip("_-") or "tool"
+	return f"{prefix}_{digest}"
+
+
+def format_mcp_tool_name(name: str, max_len: int, hash_len: int = 6) -> str:
+	"""Deterministically shorten or sanitize an MCP tool name when max_len > 0."""
+	if max_len <= 0:
+		return name
+	cap = max(max_len, MIN_MCP_TOOL_NAME_LEN)
+	if _is_valid_short_tool_name(name, cap):
+		return name
+	return _hashed_mcp_tool_name(name, cap, hash_len)
+
+
+def _canonical_tool_name(tool) -> str | None:
+	tool_action = getattr(tool, "coroutine", None) or getattr(tool, "func", None)
+	if tool_action is None:
+		return None
+	return getattr(tool, "name", None) or getattr(tool_action, "__name__", None)
+
+
+def _choose_exposed_name(
+		canonical_name: str | None,
+		cap: int,
+		seen_names: set[str] | None,
+		emitted_canonical: set[str] | None = None,
+) -> str | None:
+	if not canonical_name or cap <= 0:
+		if canonical_name and seen_names is not None:
+			seen_names.add(canonical_name)
+		return canonical_name
+	if _is_valid_short_tool_name(canonical_name, cap) and (
+			emitted_canonical is None or canonical_name not in emitted_canonical
+	):
+		if emitted_canonical is not None:
+			emitted_canonical.add(canonical_name)
+		if seen_names is not None:
+			seen_names.add(canonical_name)
+		return canonical_name
+	attempts = [(6, ""), (8, "")] + [(8, f":{idx}") for idx in range(1, MAX_MCP_ALIAS_SALTS + 1)]
+	chosen = _hashed_mcp_tool_name(canonical_name, cap, 8, ":overflow")
+	for hash_len, salt in attempts:
+		candidate = _hashed_mcp_tool_name(canonical_name, cap, hash_len, salt)
+		if seen_names is None or candidate not in seen_names:
+			chosen = candidate
+			break
+	if seen_names is not None:
+		seen_names.add(chosen)
+	return chosen
+
+
+def register_tools(mcp, tools, *, max_name_len: int | None = None) -> None:
+	"""Register a batch of tools, reserving valid canonical short names before aliasing."""
+	cap = resolve_mcp_max_tool_name_len() if max_name_len is None else (
+		max(max_name_len, MIN_MCP_TOOL_NAME_LEN) if max_name_len > 0 else 0
+	)
+	seen_names: set[str] = set()
+	emitted_canonical: set[str] = set()
+	if cap > 0:
+		for tool in tools:
+			name = _canonical_tool_name(tool)
+			if isinstance(name, str) and _is_valid_short_tool_name(name, cap):
+				seen_names.add(name)
+	for tool in tools:
+		register_tool(mcp, tool, max_name_len=cap, seen_names=seen_names, _emitted_canonical=emitted_canonical)
+
+
+def register_tool(
+		mcp,
+		tool,
+		*,
+		max_name_len: int | None = None,
+		seen_names: set[str] | None = None,
+		_emitted_canonical: set[str] | None = None,
+):
 	"""Expose a LangChain tool on the MCP server, with the hints its markers allow."""
 	tool_action = getattr(tool, "coroutine", None) or getattr(tool, "func", None)
 	if tool_action is None:
 		return
-	tool_name = getattr(tool, "name", None)
+	canonical_name = getattr(tool, "name", None) or getattr(tool_action, "__name__", None)
+	raw_cap = resolve_mcp_max_tool_name_len() if max_name_len is None else max_name_len
+	cap = max(raw_cap, MIN_MCP_TOOL_NAME_LEN) if raw_cap > 0 else 0
+	exposed_name = _choose_exposed_name(canonical_name, cap, seen_names, _emitted_canonical)
 	classification = static_classification(tool)
 	annotations = tool_annotations(classification)
 	meta = {IMPULSE_META_KEY: impulse_meta(classification)}
-	wrapped = mcp_tool(tool_action, tool_name=tool_name or None)
+	if canonical_name and exposed_name and exposed_name != canonical_name:
+		meta[CANONICAL_NAME_META_KEY] = canonical_name
+	wrapped = mcp_tool(tool_action, tool_name=canonical_name or None)
 	parameters = _explicit_parameters(tool)
 	if parameters is not None and any(
 			parameter.kind is inspect.Parameter.VAR_KEYWORD
 			for parameter in inspect.signature(wrapped).parameters.values()
 	):
 		mcp.add_tool(FunctionTool(
-			name=tool_name or tool_action.__name__,
+			name=exposed_name or tool_action.__name__,
 			description=getattr(tool, "description", None),
 			parameters=parameters,
 			annotations=annotations,
@@ -103,7 +219,7 @@ def register_tool(mcp, tool):
 		))
 		return
 	mcp.tool(
-		name=tool_name or None,
+		name=exposed_name or None,
 		annotations=annotations,
 		meta=meta,
 	)(wrapped)
