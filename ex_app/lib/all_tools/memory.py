@@ -316,6 +316,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 			headers={"Content-Type": "text/markdown"},
 			data=content,
 		)
+		response.raise_for_status()
 		return {"status": "success", "path": path}
 
 	@tool
@@ -344,11 +345,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 			return {'error': 'Invalid memory path given'}
 
 		user_id = await nc.user
-		await nc_dav_request(
+		response = await nc_dav_request(
 			nc,
 			'DELETE',
 			f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{full_path}",
 		)
+		response.raise_for_status()
 		return {"status": "success", "path": path}
 
 	@tool
@@ -371,11 +373,12 @@ async def get_tools(nc: AsyncNextcloudApp):
 			return {'error': 'Invalid memory path given'}
 
 		user_id = await nc.user
-		await nc_dav_request(
+		response = await nc_dav_request(
 			nc,
 			'DELETE',
 			f"{nc.app_cfg.endpoint}/remote.php/dav/files/{user_id}/{full_path}",
 		)
+		response.raise_for_status()
 		return {"status": "success", "path": path}
 
 	@tool
